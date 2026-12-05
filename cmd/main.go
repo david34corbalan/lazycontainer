@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,12 +52,23 @@ type model struct {
 	containers      []container.Container
 	rows            []listRow // what each row of containersTable shows
 	shownRows       []table.Row
+	collapsed       map[string]bool   // group key -> its containers are hidden (key "" is the standalone group)
+	lastSel         map[string]string // group key -> container selected when the group was collapsed
 	pending         map[string]string // container ID -> transient state while an action runs
 	settling        map[string]bool   // actions that ended; their transient state stays until the next list arrives
 	listGen         int               // bumped when an action ends, to drop stale list answers and ticks
 
 	imageTable table.Model
 	images     []image.Image
+
+	// CLI side effects, replaceable in tests. A nil getContainer/getImage
+	// uses the real package; a nil deleteImage/listImages never runs anything.
+	getContainer func(id string) (container.ContainerDetails, error)
+	getImage     func(reference string) (image.ImageDetails, error)
+	listImages   func() ([]image.Image, error)
+	deleteImage  func(reference string) error
+	confirm      *confirmState // deletion waiting for y/n; while set it owns the keyboard
+	deleting     bool          // a deletion is running
 
 	infoBox string
 
@@ -745,10 +757,13 @@ func containerAction(label, id string, fn func(string) error) tea.Cmd {
 }
 
 // listRow describes one row of the containers table: either a project header
-// or a container (idx points into model.containers).
+// or a container (idx points into model.containers). group is the key of the
+// group the row belongs to: the project name, or "" for the standalone group
+// (so a project literally named "standalone" does not collide with it).
 type listRow struct {
 	header bool
 	idx    int
+	group  string
 }
 
 const standaloneGroup = "standalone"
@@ -757,6 +772,13 @@ const standaloneGroup = "standalone"
 // a header row per project followed by its services, then the containers that
 // were not started by compose. Projects and services are sorted by name.
 func buildRows(containers []container.Container, pending map[string]string) ([]listRow, []table.Row) {
+	return buildGroupRows(containers, pending, nil)
+}
+
+// buildGroupRows is buildRows with some groups collapsed: a collapsed group
+// keeps its header (drawn with ▸, still counting every container) and hides
+// its container rows.
+func buildGroupRows(containers []container.Container, pending map[string]string, collapsed map[string]bool) ([]listRow, []table.Row) {
 	groups := map[string][]int{}
 	var projects []string
 	var standalone []int
@@ -783,7 +805,7 @@ func buildRows(containers []container.Container, pending map[string]string) ([]l
 
 	var rows []listRow
 	var tableRows []table.Row
-	add := func(title string, idxs []int) {
+	add := func(key, title string, idxs []int) {
 		byName(idxs)
 		running := 0
 		for _, i := range idxs {
@@ -791,8 +813,15 @@ func buildRows(containers []container.Container, pending map[string]string) ([]l
 				running++
 			}
 		}
-		rows = append(rows, listRow{header: true})
-		tableRows = append(tableRows, table.Row{"▾ " + title, fmt.Sprintf("%d/%d up", running, len(idxs))})
+		arrow := "▾ "
+		if collapsed[key] {
+			arrow = "▸ "
+		}
+		rows = append(rows, listRow{header: true, group: key})
+		tableRows = append(tableRows, table.Row{arrow + title, fmt.Sprintf("%d/%d up", running, len(idxs))})
+		if collapsed[key] {
+			return
+		}
 		for _, i := range idxs {
 			c := containers[i]
 			state := stateOf(c, pending)
@@ -803,15 +832,15 @@ func buildRows(containers []container.Container, pending map[string]string) ([]l
 			case stateStarting, stateStopping, stateRestarting:
 				dot = "◐"
 			}
-			rows = append(rows, listRow{idx: i})
+			rows = append(rows, listRow{idx: i, group: key})
 			tableRows = append(tableRows, table.Row{"  " + dot + " " + c.Name, state})
 		}
 	}
 	for _, p := range projects {
-		add(p, groups[p])
+		add(p, p, groups[p])
 	}
 	if len(standalone) > 0 {
-		add(standaloneGroup, standalone)
+		add("", standaloneGroup, standalone)
 	}
 	return rows, tableRows
 }
@@ -828,39 +857,130 @@ func (m *model) selectedContainer() (container.Container, bool) {
 // container (by ID) when it still exists; otherwise it selects the first one.
 func (m *model) setContainers(containers []container.Container) {
 	prevID := ""
+	prevHeader, onHeader := "", false // collapsed header the cursor was on
 	if c, ok := m.selectedContainer(); ok {
 		prevID = c.ID
+	} else if i := m.containersTable.Cursor(); i >= 0 && i < len(m.rows) && m.rows[i].header {
+		prevHeader, onHeader = m.rows[i].group, true
 	}
 	m.containers = containers
 	var tableRows []table.Row
-	m.rows, tableRows = buildRows(containers, m.pending)
+	m.rows, tableRows = buildGroupRows(containers, m.pending, m.collapsed)
 	if reflect.DeepEqual(tableRows, m.shownRows) {
 		return // nothing visible changed: keep scroll position, skip the redraw
 	}
 	m.shownRows = tableRows
 	m.containersTable.SetRows(tableRows)
 
-	cursor := 0
+	cursor, found := 0, false
 	for i, r := range m.rows {
 		if r.header {
+			if onHeader && r.group == prevHeader && m.collapsed[r.group] {
+				cursor, found = i, true
+				break
+			}
+			if !found && cursor == 0 && m.selectable(i) {
+				cursor = i // first selectable row as fallback
+			}
 			continue
 		}
-		if containers[r.idx].ID == prevID {
-			cursor = i
+		if containers[r.idx].ID == prevID && prevID != "" {
+			cursor, found = i, true
 			break
 		}
-		if cursor == 0 {
+		if !found && cursor == 0 {
 			cursor = i // first container row as fallback
 		}
 	}
 	m.containersTable.SetCursor(cursor)
 }
 
-// skipHeaders moves the cursor off a project header, in the direction the
-// user was moving, so headers are never selected.
+// selectable reports whether the cursor may rest on row i: containers and
+// collapsed headers (otherwise a collapsed group could never be expanded).
+func (m *model) selectable(i int) bool {
+	r := m.rows[i]
+	return !r.header || m.collapsed[r.group]
+}
+
+// groupCursor returns the row the cursor goes to after a group is toggled: its
+// header, or the container with that ID (the group's first container when it
+// is gone). It returns -1 when the group has no rows.
+func groupCursor(rows []listRow, containers []container.Container, group, id string, header bool) int {
+	first := -1
+	for i, r := range rows {
+		if r.group != group {
+			continue
+		}
+		if r.header {
+			if header {
+				return i
+			}
+			if first < 0 {
+				first = i // a group without containers: stay on its header
+			}
+			continue
+		}
+		if !header && containers[r.idx].ID == id && id != "" {
+			return i
+		}
+		if first < 0 || rows[first].header {
+			first = i
+		}
+	}
+	return first
+}
+
+// toggleGroup collapses or expands the group of the selected row and moves
+// the cursor: onto the header when collapsing, back onto the container that
+// was selected before when expanding.
+func (m *model) toggleGroup() tea.Cmd {
+	cur := m.containersTable.Cursor()
+	if cur < 0 || cur >= len(m.rows) {
+		return nil
+	}
+	group := m.rows[cur].group
+	prev, hadPrev := m.selectedContainer()
+
+	// copy before writing: model is passed by value and the maps are shared
+	collapsed := make(map[string]bool, len(m.collapsed)+1)
+	for k, v := range m.collapsed {
+		collapsed[k] = v
+	}
+	lastSel := make(map[string]string, len(m.lastSel)+1)
+	for k, v := range m.lastSel {
+		lastSel[k] = v
+	}
+	var target int
+	if collapsed[group] {
+		id := lastSel[group]
+		delete(collapsed, group)
+		delete(lastSel, group)
+		m.collapsed, m.lastSel = collapsed, lastSel
+		m.setContainers(m.containers)
+		target = groupCursor(m.rows, m.containers, group, id, false)
+	} else {
+		collapsed[group] = true
+		if hadPrev {
+			lastSel[group] = prev.ID
+		}
+		m.collapsed, m.lastSel = collapsed, lastSel
+		m.setContainers(m.containers)
+		target = groupCursor(m.rows, m.containers, group, "", true)
+	}
+	if target >= 0 {
+		m.containersTable.SetCursor(target)
+	}
+	if cur, _ := m.selectedContainer(); m.statsActive() && cur.ID != prev.ID {
+		return m.startStats() // the stats target changed through the toggle
+	}
+	return nil
+}
+
+// skipHeaders moves the cursor off an expanded project header, in the
+// direction the user was moving. Collapsed headers stay selectable.
 func (m *model) skipHeaders(before int) {
 	cur := m.containersTable.Cursor()
-	if cur < 0 || cur >= len(m.rows) || !m.rows[cur].header {
+	if cur < 0 || cur >= len(m.rows) || m.selectable(cur) {
 		return
 	}
 	dir := 1
@@ -869,7 +989,7 @@ func (m *model) skipHeaders(before int) {
 	}
 	for _, d := range []int{dir, -dir} {
 		for i := cur; i >= 0 && i < len(m.rows); i += d {
-			if !m.rows[i].header {
+			if m.selectable(i) {
 				m.containersTable.SetCursor(i)
 				return
 			}
@@ -986,7 +1106,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.fetchStatsCmd()
 	case tea.MouseMsg:
-		if m.showHelp {
+		if m.showHelp || m.confirm != nil {
 			return m, nil
 		}
 		if m.logDrag && (msg.Action == tea.MouseActionMotion || msg.Action == tea.MouseActionRelease) {
@@ -998,6 +1118,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress {
+			if p == paneContainers || p == paneImages {
+				return m, m.clickList(p, msg.Y)
+			}
 			cmd = m.focusPane(p)
 			if p == paneInfo && m.logsTextVisible() {
 				return m, tea.Batch(cmd, m.logsMouse(msg))
@@ -1057,7 +1180,27 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// the old loop's tick and answer are now stale and die by themselves;
 		// this refresh starts the only loop that stays alive
 		return m, fetchListCmd(m.listGen)
+	case imagesDeletedMsg:
+		m.deleting = false
+		m.source = paneImages
+		m.infoBox = msg.summary()
+		if msg.listErr == nil {
+			m.setImages(msg.images)
+		}
+		return m, nil
 	case tea.KeyMsg:
+		if m.confirm != nil {
+			switch msg.String() {
+			case "y":
+				return m, m.runConfirm()
+			case "n", "esc":
+				m.confirm = nil
+			case "ctrl+c":
+				m.stopLogs()
+				return m, tea.Quit
+			}
+			return m, nil
+		}
 		if m.showHelp {
 			switch msg.String() {
 			case keyHelp, "esc":
@@ -1093,6 +1236,25 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setContainers(m.containers) // show the transient state now
 			m.infoBox = fmt.Sprintf("Running %s on %s...", a.label, c.ID)
 			return m, containerAction(a.label, c.ID, a.run)
+		case keyDelete, keyDeleteAll:
+			if m.focus != paneImages {
+				break // not ours: the focused table keeps its own keys
+			}
+			if m.deleting {
+				return m, nil // one deletion at a time
+			}
+			if msg.String() == keyDelete {
+				m.askDeleteSelected()
+			} else {
+				m.askDeleteDangling()
+			}
+			return m, nil
+		case keyToggle:
+			// space collapses/expands the group; it must not reach the table
+			// (where it is PageDown). Other panes keep their own behavior.
+			if m.focus == paneContainers {
+				return m, m.toggleGroup()
+			}
 		case "esc":
 			if m.focus == paneInfo && (m.logSel || m.logDrag) {
 				m.clearSelection()
@@ -1121,10 +1283,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case paneImages:
 				m.loadImageInfo()
 			case paneContainers:
-				// open the container and move the focus to the details panel
-				m.source = paneContainers
-				m.focusPane(paneInfo)
-				return m, m.openContainerTab()
+				return m, m.openSelectedContainer()
 			case paneInfo:
 				if m.source == paneContainers {
 					return m, m.openContainerTab()
@@ -1153,6 +1312,70 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+// openSelectedContainer shows the selected container in the details panel and
+// moves the focus there. Enter and a click on a container row share it.
+func (m *model) openSelectedContainer() tea.Cmd {
+	m.source = paneContainers
+	m.focusPane(paneInfo)
+	return m.openContainerTab()
+}
+
+// tableRowAt returns the index of the row drawn on line `line` of the table's
+// View (0 is the title, 1 its border, rows start at 2). bubbles' table keeps
+// its scroll offset private, so the table is asked instead: a copy gets one
+// row per index holding only that index, and the line it draws on that
+// position names the row. The copy shares nothing mutable with the original.
+func tableRowAt(t table.Model, line int) (int, bool) {
+	n := len(t.Rows())
+	if line < 2 || n == 0 {
+		return 0, false
+	}
+	probe := t
+	rows := make([]table.Row, n)
+	for i := range rows {
+		rows[i] = table.Row{strconv.Itoa(i)}
+	}
+	probe.SetRows(rows)
+	lines := strings.Split(ansi.Strip(probe.View()), "\n")
+	if line >= len(lines) {
+		return 0, false
+	}
+	i, err := strconv.Atoi(strings.TrimSpace(lines[line]))
+	if err != nil || i < 0 || i >= n {
+		return 0, false
+	}
+	return i, true
+}
+
+// clickList handles a left press in the containers or images pane: it
+// focuses the pane and, on a data row, opens that row like enter does. A
+// project header, the table title or the empty space only focus the pane.
+func (m *model) clickList(p pane, y int) tea.Cmd {
+	m.focusPane(p)
+	_, _, topH, _ := m.layout()
+	top := 0
+	if p == paneImages {
+		top = topH
+	}
+	switch p {
+	case paneContainers:
+		i, ok := tableRowAt(m.containersTable, y-top-1)
+		if !ok || i >= len(m.rows) || m.rows[i].header {
+			return nil
+		}
+		m.containersTable.SetCursor(i)
+		return m.openSelectedContainer()
+	case paneImages:
+		i, ok := tableRowAt(m.imageTable, y-top-1)
+		if !ok || i >= len(m.images) {
+			return nil
+		}
+		m.imageTable.SetCursor(i)
+		m.loadImageInfo()
+	}
+	return nil
+}
+
 func (m *model) loadContainerTab() {
 	containerSelected, ok := m.selectedContainer()
 	if !ok {
@@ -1164,7 +1387,11 @@ func (m *model) loadContainerTab() {
 		return // stats and logs are fed by their own streams
 	}
 
-	containerDetails, err := container.GetDetails(containerSelected.ID)
+	getContainer := m.getContainer
+	if getContainer == nil {
+		getContainer = container.GetDetails
+	}
+	containerDetails, err := getContainer(containerSelected.ID)
 	if err != nil {
 		m.infoBox = fmt.Sprintf("Error inspecting container %s: %v", containerSelected.ID, err)
 		return
@@ -1182,14 +1409,19 @@ func (m *model) loadContainerTab() {
 
 func (m *model) loadImageInfo() {
 	m.source = paneImages
-	selectedRow := m.imageTable.SelectedRow()
-	if len(selectedRow) == 0 {
+	selected, ok := m.selectedImage()
+	if !ok {
 		m.infoBox = "No image selected"
 		return
 	}
 
-	imageName := selectedRow[0]
-	imageDetails, err := image.GetDetails(imageName)
+	// the full reference: the short name would resolve to :latest
+	imageName := selected.Reference
+	getImage := m.getImage
+	if getImage == nil {
+		getImage = image.GetDetails
+	}
+	imageDetails, err := getImage(imageName)
 	if err != nil {
 		m.infoBox = fmt.Sprintf("Error inspecting image %s: %v", imageName, err)
 	} else {
@@ -1206,6 +1438,9 @@ func (m *model) loadImageInfo() {
 func (m model) View() string {
 	if m.width == 0 || m.height == 0 {
 		return ""
+	}
+	if m.confirm != nil {
+		return confirmModal(m.width, m.height, *m.confirm)
 	}
 	if m.showHelp {
 		return helpModal(m.width, m.height)
@@ -1407,11 +1642,6 @@ func main() {
 		fmt.Println("Error listing images:", err)
 	}
 
-	imageRows := []table.Row{}
-	for _, image := range images {
-		imageRows = append(imageRows, table.Row{image.Name, image.Tag})
-	}
-
 	imageColumns := []table.Column{
 		{Title: "Images", Width: 10},
 		{Title: "", Width: 25},
@@ -1419,7 +1649,6 @@ func main() {
 
 	imageTable := table.New(
 		table.WithColumns(imageColumns),
-		table.WithRows(imageRows),
 		table.WithFocused(false),
 		table.WithHeight(5),
 	)
@@ -1439,13 +1668,17 @@ func main() {
 	m := model{
 		containersTable: containersTable,
 		imageTable:      imageTable,
-		images:          images,
 		containerTab:    containerInfoTab,
 		logsViewport:    viewport.New(infoBoxWidth, infoBoxRows),
 		follow:          container.FollowLogs,
 		copy:            defaultCopy,
+		getContainer:    container.GetDetails,
+		getImage:        image.GetDetails,
+		listImages:      image.ListAll,
+		deleteImage:     image.Delete,
 	}
 	m.setContainers(containers)
+	m.setImages(images)
 	final, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
 	if fm, ok := final.(model); ok {
 		fm.stopLogs() // never leave a `container logs --follow` behind
@@ -1469,19 +1702,26 @@ const (
 	keyRestart = "r"
 	keyStop    = "s"
 	keyStart   = "u"
+	keyToggle  = " "
+
+	keyDelete    = "d"
+	keyDeleteAll = "p"
 )
 
 var shortcuts = []shortcut{
 	{"↑/↓", "Move selection / scroll logs", "Navigation"},
 	{"tab, shift+tab", "Next / previous panel", "Navigation"},
-	{"click", "Focus a panel with the mouse", "Navigation"},
+	{"click", "Focus a panel, or click a row to open it", "Navigation"},
 	{"enter", "Load details of the selection", "Navigation"},
 	{"←/→", "Switch Info / Logs / Stats tab", "Navigation"},
 	{"drag", "Select logs text and copy it", "Logs"},
 	{"esc", "Clear the logs selection", "Logs"},
+	{"space", "Collapse / expand project group", "Container"},
 	{keyStart, "Start container", "Container"},
 	{keyStop, "Stop container", "Container"},
 	{keyRestart, "Restart container", "Container"},
+	{keyDelete, "Delete selected dangling image", "Images"},
+	{keyDeleteAll, "Delete all dangling images", "Images"},
 	{keyHelp, "Show / hide this help", "General"},
 	{"q, ctrl+c", "Quit", "General"},
 }
@@ -1503,12 +1743,19 @@ func helpModal(width, height int) string {
 	}
 	b.WriteString("\n" + groupStyle.Render("esc or ? to close"))
 
+	return placeModal(width, height, b.String())
+}
+
+// placeModal draws content in a rounded box centered on the terminal. The
+// result never exceeds width x height.
+func placeModal(width, height int, content string) string {
 	box := lipgloss.NewStyle().
 		BorderStyle(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("57")).
 		Padding(1, 3).
-		Render(b.String())
-	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
+		Render(content)
+	placed := lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
+	return lipgloss.NewStyle().MaxWidth(width).MaxHeight(height).Render(placed)
 }
 
 // scrollbar renders a one-column vertical scrollbar of the given height. The
@@ -1538,4 +1785,239 @@ func scrollbar(height, total, offset int) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// --- dangling images ---
+
+// danglingMarker prefixes the name of an image that has no tag.
+const danglingMarker = "◌ "
+
+// selectedImage returns the image under the images cursor.
+func (m model) selectedImage() (image.Image, bool) {
+	i := m.imageTable.Cursor()
+	if i < 0 || i >= len(m.images) {
+		return image.Image{}, false
+	}
+	return m.images[i], true
+}
+
+// imageRows builds the table rows and the title of the first column.
+func imageRows(images []image.Image) ([]table.Row, string) {
+	rows := make([]table.Row, len(images))
+	dangling := 0
+	for i, im := range images {
+		name := im.Name
+		if im.Dangling {
+			name = danglingMarker + name
+			dangling++
+		}
+		rows[i] = table.Row{name, im.Tag}
+	}
+	title := "Images"
+	if dangling > 0 {
+		title = fmt.Sprintf("Images · %d dangling", dangling)
+	}
+	return rows, title
+}
+
+// setImages replaces the list and keeps the selection on the same reference.
+// When it is gone the cursor keeps its index, clamped to the new length.
+func (m *model) setImages(images []image.Image) {
+	prev, hadPrev := m.selectedImage()
+	idx := m.imageTable.Cursor()
+	m.images = images
+	rows, title := imageRows(images)
+	if cols := m.imageTable.Columns(); len(cols) > 0 && cols[0].Title != title {
+		cols = append([]table.Column(nil), cols...) // never write into a slice other copies of the model share
+		cols[0].Title = title
+		m.imageTable.SetColumns(cols)
+	}
+	m.imageTable.SetRows(rows)
+	if len(rows) == 0 {
+		return
+	}
+	cursor := min(max(idx, 0), len(rows)-1)
+	if hadPrev {
+		for i, im := range images {
+			if im.Reference == prev.Reference {
+				cursor = i
+				break
+			}
+		}
+	}
+	m.imageTable.SetCursor(cursor)
+}
+
+// imageUser returns the ID of a container created from the image, if any.
+// Any state counts: the CLI deletes an image even when a container uses it.
+func (m model) imageUser(reference string) (string, bool) {
+	for _, c := range m.containers {
+		if c.Image == reference {
+			return c.ID, true
+		}
+	}
+	return "", false
+}
+
+// imageNotice shows a message about images in the details panel.
+func (m *model) imageNotice(msg string) {
+	m.source = paneImages
+	m.infoBox = msg
+}
+
+// confirmState is a deletion waiting for the user's answer.
+type confirmState struct {
+	refs    []string // references that will be deleted
+	skipped int      // dangling images left alone because a container uses them
+}
+
+// askDeleteSelected prepares the deletion of the selected image: only a
+// dangling image that no container uses may go.
+func (m *model) askDeleteSelected() {
+	im, ok := m.selectedImage()
+	switch {
+	case !ok:
+		m.imageNotice("No image selected")
+	case !im.Dangling:
+		m.imageNotice("Only dangling images can be deleted")
+	default:
+		if id, used := m.imageUser(im.Reference); used {
+			m.imageNotice("In use by " + id)
+			return
+		}
+		m.confirm = &confirmState{refs: []string{im.Reference}}
+	}
+}
+
+// askDeleteDangling prepares the deletion of every dangling image that no
+// container uses. It deletes one by one: `image prune` would also remove the
+// ones in use.
+func (m *model) askDeleteDangling() {
+	var refs []string
+	dangling := 0
+	for _, im := range m.images {
+		if !im.Dangling {
+			continue
+		}
+		dangling++
+		if _, used := m.imageUser(im.Reference); !used {
+			refs = append(refs, im.Reference)
+		}
+	}
+	switch {
+	case dangling == 0:
+		m.imageNotice("No dangling images")
+	case len(refs) == 0 && dangling == 1:
+		m.imageNotice("The dangling image is in use")
+	case len(refs) == 0:
+		m.imageNotice(fmt.Sprintf("All %d dangling images are in use", dangling))
+	default:
+		m.confirm = &confirmState{refs: refs, skipped: dangling - len(refs)}
+	}
+}
+
+// runConfirm starts the confirmed deletion. Usage is checked again: a
+// container may have been created from the image while the modal was open.
+func (m *model) runConfirm() tea.Cmd {
+	c := m.confirm
+	m.confirm = nil
+	var refs []string
+	for _, ref := range c.refs {
+		if _, used := m.imageUser(ref); !used {
+			refs = append(refs, ref)
+		}
+	}
+	skipped := c.skipped + len(c.refs) - len(refs)
+	if len(refs) == 0 {
+		m.imageNotice("Nothing deleted: the images are in use")
+		return nil
+	}
+	m.deleting = true
+	m.imageNotice("Deleting...")
+	return deleteImagesCmd(m.deleteImage, m.listImages, refs, skipped)
+}
+
+// imagesDeletedMsg is the answer of deleteImagesCmd.
+type imagesDeletedMsg struct {
+	deleted []string
+	failed  []imageFailure
+	skipped int
+	images  []image.Image // the list read after the deletions
+	listErr error
+}
+
+type imageFailure struct {
+	ref string
+	err error
+}
+
+// summary is the text shown in the details panel once the deletion ends.
+func (d imagesDeletedMsg) summary() string {
+	var lines []string
+	if n := len(d.deleted); n == 1 {
+		lines = append(lines, "Deleted 1 image")
+	} else if n > 1 {
+		lines = append(lines, fmt.Sprintf("Deleted %d images", n))
+	}
+	for _, f := range d.failed {
+		lines = append(lines, fmt.Sprintf("Failed to delete %s: %v", f.ref, f.err))
+	}
+	if d.skipped > 0 {
+		lines = append(lines, fmt.Sprintf("Skipped %d in use", d.skipped))
+	}
+	if d.listErr != nil {
+		lines = append(lines, "Could not refresh images: "+d.listErr.Error())
+	}
+	return strings.Join(lines, "\n")
+}
+
+// deleteImagesCmd deletes the references one by one and then reads the list
+// again, all off the UI goroutine.
+func deleteImagesCmd(del func(string) error, list func() ([]image.Image, error), refs []string, skipped int) tea.Cmd {
+	return func() tea.Msg {
+		msg := imagesDeletedMsg{skipped: skipped}
+		for _, ref := range refs {
+			err := errors.New("deleting is not available")
+			if del != nil {
+				err = del(ref)
+			}
+			if err != nil {
+				msg.failed = append(msg.failed, imageFailure{ref, err})
+			} else {
+				msg.deleted = append(msg.deleted, ref)
+			}
+		}
+		if list == nil {
+			msg.listErr = errors.New("listing is not available")
+		} else {
+			msg.images, msg.listErr = list()
+		}
+		return msg
+	}
+}
+
+// confirmModal asks before images are deleted (same look as the help modal).
+func confirmModal(width, height int, c confirmState) string {
+	title := "Delete dangling image?"
+	if len(c.refs) > 1 {
+		title = fmt.Sprintf("Delete %d dangling images?", len(c.refs))
+	}
+	textW := max(1, width-12) // border (2) + padding (6) + a margin
+	line := func(s string) string { return ansi.Truncate(s, textW, "…") }
+
+	shown := min(len(c.refs), max(1, height-12))
+	var b strings.Builder
+	b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Render(line(title)) + "\n\n")
+	for _, ref := range c.refs[:shown] {
+		b.WriteString(line(ref) + "\n")
+	}
+	if more := len(c.refs) - shown; more > 0 {
+		b.WriteString(line(fmt.Sprintf("… and %d more", more)) + "\n")
+	}
+	if c.skipped > 0 {
+		b.WriteString("\n" + line(fmt.Sprintf("%d in use, skipped", c.skipped)) + "\n")
+	}
+	hint := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Bold(true)
+	b.WriteString("\n" + hint.Render(line("y confirm   n or esc cancel")))
+	return placeModal(width, height, b.String())
 }

@@ -30,7 +30,7 @@ $ lazycontainer
 
 Press `key-up` ⬆️ / `key-down` ⬇️ to navigate across containers.
 
-Containers started with docker compose are grouped by project, like a desktop app: a header per project (`▾ deploy  3/3 up`) and, below it, each service by name. Containers that were not started by compose go under `standalone`. The Info tab also shows the project and service.
+Containers started with docker compose are grouped by project, like a desktop app: a header per project (`▾ deploy  3/3 up`) and, below it, each service by name. Containers that were not started by compose go under `standalone`. The Info tab also shows the project and service. Press `space` on the containers list to collapse or expand the group of the selected row: a collapsed group shows only its header (`▸ deploy  3/3 up`, the count still includes the hidden containers) and stays collapsed while the list refreshes. The cursor moves to the header when you collapse and back to the container you had selected when you expand. While a collapsed header is selected no container is selected, so `u`/`s`/`r` do nothing.
 
 Press `tab` / `shift+tab` to move between the three panels (containers, images, details), or click a panel with the mouse. The focused panel is drawn with a thick blue border.
 
@@ -39,6 +39,10 @@ Press `left` / `right` to switch the container tabs: Info, Logs (live: new lines
 In the Logs tab long lines wrap onto the next rows. Drag with the left mouse button over the logs to select text: it is highlighted and copied to the clipboard when you release the button (`pbcopy` on macOS, an OSC 52 escape elsewhere), and the tab bar shows `Copied N lines`. Wrapped rows are copied as one line. Dragging above or below the logs scrolls them. A click without dragging, `esc` (details panel focused), a resize or a reopened stream clears the selection.
 
 Press `enter` to select a resource (container or image) and see its details. On a container, `enter` also moves the focus to the details panel.
+
+Clicking a container or image row does the same as moving the cursor there and pressing `enter` (on a container the focus moves to the details panel). Clicking a project header, the table title or empty space only focuses the pane.
+
+The images pane also lists dangling images, the ones with no tag (they show `◌ name` with tag `<none>`, and the title counts them: `Images · 2 dangling`). With the images pane focused, `d` deletes the selected dangling image and `p` deletes all of them, after a confirmation (`y` confirms, `n` or `esc` cancels). Images used by a container (running or not) are never deleted: `d` answers `In use by <container>` and `p` skips them. Tagged images cannot be deleted from the app.
 
 Press `?` to open a modal with all keyboard shortcuts (`esc` or `?` closes it).
 

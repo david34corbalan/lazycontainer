@@ -6,6 +6,7 @@ import (
 	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
 	container "lazycontainer/pkg/container"
+	image "lazycontainer/pkg/image"
 	"strings"
 	"sync"
 	"testing"
@@ -1482,7 +1483,7 @@ func TestSelectionIgnoredOutsideLogsAndInOtherPanes(t *testing.T) {
 	var copied []string
 	m := copyModel(&copied)
 	m.appendLogs([]string{"hello world"})
-	m, cmds := send(m, click(5, 5), motion(8, 5), release(8, 5))
+	m, cmds := send(m, click(5, 1), motion(8, 5), release(8, 5)) // title row: a click on a row now opens it
 	m = finish(m, cmds)
 	if m.logSel || len(copied) != 0 || m.focus != paneContainers {
 		t.Errorf("left panes: sel=%v copied=%q focus=%d", m.logSel, copied, m.focus)
@@ -1523,5 +1524,1084 @@ func TestSelectionTextPure(t *testing.T) {
 	}
 	if got := selectionText(rows, 0, 1, 0, 2); got != "bc" {
 		t.Errorf("got %q", got)
+	}
+}
+
+// --- collapsible groups ---
+
+func spaceKey() tea.Msg { return tea.KeyMsg{Type: tea.KeySpace} }
+
+func rowTitles(m model) []string {
+	var out []string
+	for _, r := range m.containersTable.Rows() {
+		out = append(out, strings.TrimSpace(r[0]))
+	}
+	return out
+}
+
+func selectedName(m model) string {
+	if c, ok := m.selectedContainer(); ok {
+		return c.Name
+	}
+	return "<header>"
+}
+
+func cursorRow(m model) []string { return m.containersTable.Rows()[m.containersTable.Cursor()] }
+
+// selectNamed puts the cursor on the container with that name.
+func selectNamed(m model, name string) model {
+	for i, r := range m.rows {
+		if !r.header && m.containers[r.idx].Name == name {
+			m.containersTable.SetCursor(i)
+		}
+	}
+	return m
+}
+
+func collapseDeploy(t *testing.T) model {
+	t.Helper()
+	m := newTestModel()
+	m.setContainers(sampleContainers())
+	m = selectNamed(m, "valkey")
+	next, _ := m.Update(spaceKey())
+	return next.(model)
+}
+
+func TestSpaceCollapsesGroupOfSelectedContainer(t *testing.T) {
+	m := collapseDeploy(t)
+	want := "▸ deploy|▾ web|● postgres|▾ standalone|● buildkit"
+	if got := strings.Join(rowTitles(m), "|"); got != want {
+		t.Fatalf("rows = %s\nwant %s", got, want)
+	}
+	if got := cursorRow(m); !strings.HasPrefix(got[0], "▸ deploy") || got[1] != "1/2 up" {
+		t.Errorf("cursor row = %v, want collapsed deploy header with 1/2 up", got)
+	}
+	if _, ok := m.selectedContainer(); ok {
+		t.Error("a collapsed header must not select a container")
+	}
+	if len(m.rows) != 5 {
+		t.Errorf("rows len = %d, want 5", len(m.rows))
+	}
+}
+
+func TestSpaceExpandsAndRestoresSelection(t *testing.T) {
+	m := collapseDeploy(t)
+	next, _ := m.Update(spaceKey())
+	m = next.(model)
+	want := "▾ deploy|○ billing-api|● valkey|▾ web|● postgres|▾ standalone|● buildkit"
+	if got := strings.Join(rowTitles(m), "|"); got != want {
+		t.Fatalf("rows = %s\nwant %s", got, want)
+	}
+	if got := selectedName(m); got != "valkey" {
+		t.Errorf("selected %q after expanding, want valkey (the one selected before)", got)
+	}
+}
+
+func TestExpandFallsBackToFirstContainerWhenRememberedIsGone(t *testing.T) {
+	m := collapseDeploy(t)
+	m.setContainers([]container.Container{
+		{ID: "billing-api.deploy", Name: "billing-api", Service: "billing-api", Project: "deploy", State: "stopped"},
+		{ID: "buildkit", Name: "buildkit", State: "running"},
+	})
+	next, _ := m.Update(spaceKey())
+	m = next.(model)
+	if got := selectedName(m); got != "billing-api" {
+		t.Errorf("selected %q, want first container of the group", got)
+	}
+}
+
+func TestSpaceNeverPages(t *testing.T) {
+	m := newTestModel()
+	m.setContainers([]container.Container{
+		{ID: "a", Name: "a", Project: "p", Service: "a", State: "running"},
+		{ID: "b", Name: "b", Project: "p", Service: "b", State: "running"},
+		{ID: "c", Name: "c", Project: "p", Service: "c", State: "running"},
+		{ID: "d", Name: "d", Project: "p", Service: "d", State: "running"},
+		{ID: "e", Name: "e", Project: "q", Service: "e", State: "running"},
+		{ID: "f", Name: "f", Project: "q", Service: "f", State: "running"},
+	})
+	m = selectNamed(m, "b")
+	next, _ := m.Update(spaceKey())
+	m = next.(model)
+	if m.containersTable.Cursor() != 0 || !strings.HasPrefix(cursorRow(m)[0], "▸ p") {
+		t.Errorf("cursor = %d row %v, want header of p at 0", m.containersTable.Cursor(), cursorRow(m))
+	}
+}
+
+func TestArrowsLandOnCollapsedHeader(t *testing.T) {
+	m := collapseDeploy(t) // rows: ▸ deploy, ▾ web, postgres, ▾ standalone, buildkit
+	down := tea.KeyMsg{Type: tea.KeyDown}
+	up := tea.KeyMsg{Type: tea.KeyUp}
+	next, _ := m.Update(down) // from collapsed header: expanded web header is skipped
+	m = next.(model)
+	if got := selectedName(m); got != "postgres" {
+		t.Fatalf("down from collapsed header: %q, want postgres", got)
+	}
+	next, _ = m.Update(up) // expanded web header skipped, lands on collapsed deploy header
+	m = next.(model)
+	if got := selectedName(m); got != "<header>" || m.containersTable.Cursor() != 0 {
+		t.Errorf("up: selected %q cursor %d, want collapsed deploy header", got, m.containersTable.Cursor())
+	}
+
+	// down from the last container of a group above a collapsed one
+	m2 := newTestModel()
+	m2.setContainers(sampleContainers())
+	m2 = selectNamed(m2, "postgres")
+	n2, _ := m2.Update(spaceKey()) // collapse web: cursor on ▸ web
+	m2 = n2.(model)
+	m2 = selectNamed(m2, "valkey")
+	n2, _ = m2.Update(down)
+	m2 = n2.(model)
+	if row := cursorRow(m2); !strings.HasPrefix(row[0], "▸ web") {
+		t.Errorf("down from valkey landed on %v, want collapsed web header", row)
+	}
+	m2 = selectNamed(m2, "buildkit")
+	n2, _ = m2.Update(up)
+	m2 = n2.(model)
+	if row := cursorRow(m2); !strings.HasPrefix(row[0], "▸ web") {
+		t.Errorf("up from buildkit landed on %v, want collapsed web header", row)
+	}
+}
+
+func TestCollapsedStateSurvivesPolling(t *testing.T) {
+	m := collapseDeploy(t)
+	before := strings.Join(rowTitles(m), "|")
+
+	// identical list
+	m.setContainers(sampleContainers())
+	if got := strings.Join(rowTitles(m), "|"); got != before || m.containersTable.Cursor() != 0 {
+		t.Errorf("identical list changed rows/cursor: %s cursor %d", got, m.containersTable.Cursor())
+	}
+
+	// a new container in the collapsed group stays hidden, the count grows
+	more := append(sampleContainers(), container.Container{ID: "a.deploy", Name: "a", Project: "deploy", Service: "a", State: "running"})
+	next, _ := m.Update(listMsg{containers: more, gen: m.listGen})
+	m = next.(model)
+	if got := strings.Join(rowTitles(m), "|"); !strings.HasPrefix(got, "▸ deploy|▾ web") {
+		t.Errorf("rows after new container = %s", got)
+	}
+	if got := cursorRow(m); got[1] != "2/3 up" || !strings.HasPrefix(got[0], "▸ deploy") {
+		t.Errorf("header = %v, want collapsed deploy 2/3 up", got)
+	}
+	if m.containersTable.Cursor() != 0 {
+		t.Errorf("cursor moved to %d", m.containersTable.Cursor())
+	}
+
+	// a state change through polling
+	changed := append([]container.Container(nil), more...)
+	for i := range changed {
+		if changed[i].ID == "billing-api.deploy" {
+			changed[i].State = "running"
+		}
+	}
+	next, _ = m.Update(listMsg{containers: changed, gen: m.listGen})
+	m = next.(model)
+	if got := cursorRow(m); got[1] != "3/3 up" || !strings.HasPrefix(got[0], "▸ deploy") || m.containersTable.Cursor() != 0 {
+		t.Errorf("after state change: row %v cursor %d", got, m.containersTable.Cursor())
+	}
+
+	// a container of the group is removed
+	next, _ = m.Update(listMsg{containers: sampleContainers(), gen: m.listGen})
+	m = next.(model)
+	if got := cursorRow(m); got[1] != "1/2 up" || m.containersTable.Cursor() != 0 {
+		t.Errorf("after removal: row %v", got)
+	}
+}
+
+func TestCollapsedStateSurvivesPendingAndResize(t *testing.T) {
+	m := newTestModel()
+	m.setContainers(sampleContainers())
+	m = selectNamed(m, "postgres")
+	next, _ := m.Update(spaceKey()) // collapse web
+	m = next.(model)
+	m.pending = map[string]string{"platform_postgres": stateStopping}
+	m.setContainers(m.containers)
+	if got := cursorRow(m); !strings.HasPrefix(got[0], "▸ web") || got[1] != "0/1 up" {
+		t.Errorf("with pending state: %v", got)
+	}
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 90, Height: 30})
+	m = next.(model)
+	if got := cursorRow(m); !strings.HasPrefix(got[0], "▸ web") {
+		t.Errorf("after resize: %v", got)
+	}
+}
+
+func TestStandaloneGroupAndProjectNamedStandaloneAreIndependent(t *testing.T) {
+	m := newTestModel()
+	m.setContainers([]container.Container{
+		{ID: "x.s", Name: "x", Service: "x", Project: "standalone", State: "running"},
+		{ID: "plain", Name: "plain", State: "running"},
+	})
+	if got := strings.Join(rowTitles(m), "|"); got != "▾ standalone|● x|▾ standalone|● plain" {
+		t.Fatalf("setup rows = %s", got)
+	}
+	m = selectNamed(m, "plain")
+	next, _ := m.Update(spaceKey())
+	m = next.(model)
+	if got := strings.Join(rowTitles(m), "|"); got != "▾ standalone|● x|▸ standalone" {
+		t.Errorf("collapsing the standalone group: %s", got)
+	}
+	m = selectNamed(m, "x")
+	next, _ = m.Update(spaceKey())
+	m = next.(model)
+	if got := strings.Join(rowTitles(m), "|"); got != "▸ standalone|▸ standalone" {
+		t.Errorf("both collapsed: %s", got)
+	}
+	// expand only the project: the real standalone group stays collapsed
+	m.containersTable.SetCursor(0)
+	next, _ = m.Update(spaceKey())
+	m = next.(model)
+	if got := strings.Join(rowTitles(m), "|"); got != "▾ standalone|● x|▸ standalone" {
+		t.Errorf("expanding the project only: %s", got)
+	}
+}
+
+func TestSpaceOutsideContainersPaneDoesNotToggle(t *testing.T) {
+	for _, p := range []pane{paneImages, paneInfo} {
+		m := newTestModel()
+		m.setContainers(sampleContainers())
+		m = selectNamed(m, "valkey")
+		m.focusPane(p)
+		before := strings.Join(rowTitles(m), "|")
+		cursor := m.containersTable.Cursor()
+		next, _ := m.Update(spaceKey())
+		m = next.(model)
+		if got := strings.Join(rowTitles(m), "|"); got != before || m.containersTable.Cursor() != cursor {
+			t.Errorf("pane %d: space changed the containers list (%s, cursor %d)", p, got, m.containersTable.Cursor())
+		}
+	}
+}
+
+func TestSpaceInImagesPaneStillReachesImageTable(t *testing.T) {
+	m := newTestModel()
+	m.images = nil
+	rows := []table.Row{{"a", "1"}, {"b", "1"}, {"c", "1"}, {"d", "1"}}
+	m.imageTable.SetRows(rows)
+	m.focusPane(paneImages)
+	next, _ := m.Update(spaceKey())
+	m = next.(model)
+	if m.imageTable.Cursor() == 0 {
+		t.Error("space in the images pane must keep its table behavior (page down)")
+	}
+}
+
+func TestActionsOnCollapsedHeaderDoNothing(t *testing.T) {
+	m := collapseDeploy(t)
+	for _, k := range []string{keyStart, keyStop, keyRestart} {
+		next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)})
+		nm := next.(model)
+		if cmd != nil || nm.infoBox != "No container selected" || len(nm.pending) != 0 {
+			t.Errorf("%s on collapsed header: cmd=%v info=%q pending=%v", k, cmd != nil, nm.infoBox, nm.pending)
+		}
+	}
+}
+
+func TestCollapseClosesLogsAndExpandReopens(t *testing.T) {
+	f := newFakeFollow()
+	m := logsModel(f)
+	m = selectNamed(m, "valkey")
+	next, cmd := m.Update(nil) // sync: opens the stream
+	m = next.(model)
+	_ = runCmd(cmd, 50*time.Millisecond)
+	waitFor(t, "stream open", func() bool { return f.openCount() == 1 })
+
+	next, _ = m.Update(spaceKey())
+	m = next.(model)
+	if m.stream != nil {
+		t.Error("stream must close while a header is selected")
+	}
+	waitFor(t, "stream closed", func() bool { return f.cancelCount() == 1 })
+
+	next, cmd = m.Update(spaceKey())
+	m = next.(model)
+	_ = runCmd(cmd, 50*time.Millisecond)
+	if m.stream == nil || m.stream.id != "valkey.deploy" {
+		t.Errorf("stream after expanding = %+v, want valkey", m.stream)
+	}
+	m.stopLogs()
+}
+
+func TestCollapseExpandRestartsStatsSampling(t *testing.T) {
+	m := statsModel()
+	m.setContainers([]container.Container{
+		{ID: "web", Name: "web", Project: "p", Service: "web", State: "running"},
+	})
+	m = selectNamed(m, "web")
+	gen := m.statsGen
+	next, cmd := m.Update(spaceKey()) // collapse: header selected, no sample possible
+	m = next.(model)
+	if cmd != nil {
+		t.Error("no container selected: nothing to sample")
+	}
+	if m.statsGen <= gen {
+		t.Error("collapse must invalidate the old sampling loop")
+	}
+	gen = m.statsGen
+	next, cmd = m.Update(spaceKey()) // expand: web selected again
+	m = next.(model)
+	if m.statsGen <= gen || cmd == nil {
+		t.Errorf("expand must restart sampling: gen %d->%d cmd=%v", gen, m.statsGen, cmd != nil)
+	}
+}
+
+func TestCollapsedViewKeepsTerminalSizeAndShowsMessage(t *testing.T) {
+	m := collapseDeploy(t)
+	m.containerTab = containerStatsTab
+	m.source = paneContainers
+	out := m.View()
+	if lipgloss.Width(out) != m.width || lipgloss.Height(out) != m.height {
+		t.Errorf("view = %dx%d, want %dx%d", lipgloss.Width(out), lipgloss.Height(out), m.width, m.height)
+	}
+	if !strings.Contains(out, "▸ deploy") || !strings.Contains(out, "1/2 up") {
+		t.Error("collapsed header not rendered")
+	}
+	if !strings.Contains(out, "No container selected") {
+		t.Error("stats tab must say no container is selected on a header")
+	}
+}
+
+func TestCollapseShortcutIsListed(t *testing.T) {
+	found := false
+	for _, s := range shortcuts {
+		if s.keys == "space" && s.desc == "Collapse / expand project group" && s.group == "Container" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("shortcut for space missing")
+	}
+	if out := helpModal(100, 40); !strings.Contains(out, "Collapse / expand project group") {
+		t.Error("help modal does not list the collapse shortcut")
+	}
+}
+
+func TestGroupCursorTargets(t *testing.T) {
+	rows := []listRow{
+		{header: true, group: "g1"}, {idx: 0, group: "g1"}, {idx: 1, group: "g1"},
+		{header: true, group: "g2"}, {idx: 2, group: "g2"},
+	}
+	containers := []container.Container{{ID: "a"}, {ID: "b"}, {ID: "c"}}
+	if got := groupCursor(rows, containers, "g1", "", true); got != 0 {
+		t.Errorf("header of g1 = %d", got)
+	}
+	if got := groupCursor(rows, containers, "g1", "b", false); got != 2 {
+		t.Errorf("remembered b = %d, want 2", got)
+	}
+	if got := groupCursor(rows, containers, "g1", "zzz", false); got != 1 {
+		t.Errorf("missing id falls back to first = %d, want 1", got)
+	}
+	if got := groupCursor(rows, containers, "g2", "a", false); got != 4 {
+		t.Errorf("id of another group must not match: %d, want 4", got)
+	}
+	if got := groupCursor(rows, containers, "nope", "", false); got != -1 {
+		t.Errorf("unknown group = %d, want -1", got)
+	}
+}
+
+// --- click opens rows, dangling images ---
+
+func key(s string) tea.Msg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)} }
+
+// leftLine returns the text of screen row y inside the left column.
+func leftLine(m model, y int) string {
+	lines := strings.Split(ansi.Strip(m.View()), "\n")
+	if y < 0 || y >= len(lines) {
+		return ""
+	}
+	leftW, _, _, _ := m.layout()
+	return ansi.Truncate(lines[y], leftW, "")
+}
+
+// yOf finds the screen row of the left column that shows text.
+func yOf(t *testing.T, m model, text string) int {
+	t.Helper()
+	for y := 0; y < m.height; y++ {
+		if strings.Contains(leftLine(m, y), text) {
+			return y
+		}
+	}
+	t.Fatalf("%q not on screen:\n%s", text, ansi.Strip(m.View()))
+	return -1
+}
+
+func uiContainers(n int) []container.Container {
+	var cs []container.Container
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("svc%02d", i)
+		cs = append(cs, container.Container{ID: name, Name: name, State: "running", Image: "img-" + name})
+	}
+	return cs
+}
+
+func fakeContainerDetails(id string) (container.ContainerDetails, error) {
+	return container.ContainerDetails{ID: id, Image: "img-" + id}, nil
+}
+
+func dg(n int) string { return strings.Repeat(fmt.Sprintf("%x", n), 64) }
+
+func sampleImages() []image.Image {
+	return []image.Image{
+		{Name: "alpine", Tag: "latest", Reference: "docker.io/library/alpine:latest", Digest: "694479177966"},
+		{Name: "alpine", Tag: "<none>", Reference: "docker.io/library/alpine@sha256:" + dg(1), Digest: "111111111111", Dangling: true},
+		{Name: "app", Tag: "1", Reference: "docker.io/library/app:1", Digest: "222222222222"},
+		{Name: "redis", Tag: "<none>", Reference: "docker.io/library/redis@sha256:" + dg(2), Digest: "333333333333", Dangling: true},
+	}
+}
+
+// fakeImages replaces the image CLI: nothing here ever runs the real one.
+type fakeImages struct {
+	mu        sync.Mutex
+	all       []image.Image
+	deleted   []string
+	fail      map[string]string
+	inspected []string
+	listCalls int
+}
+
+func (f *fakeImages) del(ref string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleted = append(f.deleted, ref)
+	if msg, ok := f.fail[ref]; ok {
+		return errors.New(msg)
+	}
+	var rest []image.Image
+	for _, im := range f.all {
+		if im.Reference != ref {
+			rest = append(rest, im)
+		}
+	}
+	f.all = rest
+	return nil
+}
+
+func (f *fakeImages) list() ([]image.Image, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listCalls++
+	return append([]image.Image(nil), f.all...), nil
+}
+
+func (f *fakeImages) details(ref string) (image.ImageDetails, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.inspected = append(f.inspected, ref)
+	return image.ImageDetails{Name: ref, Id: "sha256:x", Size: 1048576, Created: "2025-05-29T16:02:07Z"}, nil
+}
+
+func (f *fakeImages) deletedRefs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.deleted...)
+}
+
+func imagesModel(f *fakeImages) model {
+	m := newTestModel()
+	m.getContainer = fakeContainerDetails
+	m.getImage = f.details
+	m.listImages = f.list
+	m.deleteImage = f.del
+	m.setImages(append([]image.Image(nil), f.all...))
+	m.focusPane(paneImages)
+	return m
+}
+
+func selectImage(m model, ref string) model {
+	for i, im := range m.images {
+		if im.Reference == ref {
+			m.imageTable.SetCursor(i)
+		}
+	}
+	return m
+}
+
+func selectedRef(m model) string {
+	if im, ok := m.selectedImage(); ok {
+		return im.Reference
+	}
+	return ""
+}
+
+// feed runs a command and hands the delete results back to the model.
+func feed(m model, cmd tea.Cmd) model {
+	for _, msg := range runCmd(cmd, time.Second) {
+		if dm, ok := msg.(imagesDeletedMsg); ok {
+			next, _ := m.Update(dm)
+			m = next.(model)
+		}
+	}
+	return m
+}
+
+func uiModel(n int) model {
+	m := newTestModel()
+	m.getContainer = fakeContainerDetails
+	m.setContainers(uiContainers(n))
+	return m
+}
+
+func TestClickOnContainerOpensItLikeEnter(t *testing.T) {
+	m := runningModel()
+	m.getContainer = fakeContainerDetails
+	m.focusPane(paneImages) // focus elsewhere first
+	y := yOf(t, m, "billing-api")
+	next, _ := m.Update(click(5, y))
+	got := next.(model)
+
+	if name := selectedName(got); name != "billing-api" {
+		t.Fatalf("selected %q, want billing-api", name)
+	}
+	if got.focus != paneInfo || got.source != paneContainers || got.containersTable.Focused() {
+		t.Errorf("focus=%d source=%d tableFocused=%v", got.focus, got.source, got.containersTable.Focused())
+	}
+	if !strings.Contains(got.infoBox, "ID: billing-api.deploy") {
+		t.Errorf("infoBox = %q", got.infoBox)
+	}
+
+	// the same selection opened with enter ends in the same state
+	e := runningModel()
+	e.getContainer = fakeContainerDetails
+	e = selectNamed(e, "billing-api")
+	nextE, _ := e.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	want := nextE.(model)
+	if got.focus != want.focus || got.source != want.source || got.infoBox != want.infoBox {
+		t.Errorf("click != enter: focus %d/%d source %d/%d info %q / %q", got.focus, want.focus, got.source, want.source, got.infoBox, want.infoBox)
+	}
+}
+
+func TestClickOnHeaderOrEmptyAreaOnlyFocuses(t *testing.T) {
+	m := runningModel()
+	m.getContainer = fakeContainerDetails
+	m.infoBox = "untouched"
+	cursor := m.containersTable.Cursor()
+	leftW, _, topH, _ := m.layout()
+	_ = leftW
+	ys := map[string]int{
+		"project header":   yOf(t, m, "deploy  "),
+		"table title":      1,
+		"title border":     2,
+		"empty area":       topH - 3,
+		"pane bottom edge": topH - 1,
+	}
+	for name, y := range ys {
+		if name == "project header" {
+			y = yOf(t, m, "▾ deploy")
+		}
+		n := m
+		n.focusPane(paneImages)
+		next, cmd := n.Update(click(5, y))
+		got := next.(model)
+		if got.focus != paneContainers {
+			t.Errorf("%s: focus = %d, want containers", name, got.focus)
+		}
+		if got.containersTable.Cursor() != cursor || got.source != paneContainers || got.infoBox != "untouched" || cmd != nil {
+			t.Errorf("%s: cursor %d->%d source=%d info=%q cmd=%v", name, cursor, got.containersTable.Cursor(), got.source, got.infoBox, cmd != nil)
+		}
+	}
+}
+
+func TestClickMapsRowsWhenListIsScrolled(t *testing.T) {
+	m := uiModel(40)
+	for i := 0; i < 30; i++ {
+		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		m = next.(model)
+	}
+	if strings.Contains(ansi.Strip(m.View()), "svc00") {
+		t.Fatal("test needs a scrolled list")
+	}
+	check := func(label string, m model) {
+		t.Helper()
+		_, _, topH, _ := m.layout()
+		clicked := 0
+		for y := 3; y < topH-1; y++ {
+			line := leftLine(m, y)
+			i := strings.Index(line, "svc")
+			if i < 0 {
+				continue
+			}
+			name := line[i : i+5]
+			next, _ := m.Update(click(5, y))
+			if got := selectedName(next.(model)); got != name {
+				t.Errorf("%s: click at y=%d on %q selected %q", label, y, name, got)
+			}
+			clicked++
+		}
+		if clicked < 10 {
+			t.Errorf("%s: only %d rows clicked", label, clicked)
+		}
+	}
+	check("scrolled", m)
+
+	// after the list is refreshed (a state changed, so rows are rebuilt)
+	fresh := uiContainers(40)
+	fresh[35].State = "stopped"
+	next, _ := m.Update(listMsg{gen: m.listGen, containers: fresh})
+	check("after refresh", next.(model))
+
+	// resized
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	check("after resize", next.(model))
+}
+
+func TestClickOnContainerStartsStatsOrOpensLogs(t *testing.T) {
+	m := uiModel(5)
+	m.containerTab = containerStatsTab
+	gen := m.statsGen
+	next, cmd := m.Update(click(5, yOf(t, m, "svc03")))
+	got := next.(model)
+	if cmd == nil || got.statsGen != gen+1 || selectedName(got) != "svc03" || got.focus != paneInfo {
+		t.Errorf("stats: cmd=%v gen %d->%d selected=%s focus=%d", cmd != nil, gen, got.statsGen, selectedName(got), got.focus)
+	}
+
+	f := newFakeFollow()
+	l := uiModel(5)
+	l.follow = f.follow
+	l.containerTab = containerLogsTab
+	next, cmd = l.Update(click(5, yOf(t, l, "svc03")))
+	got = next.(model)
+	if got.stream == nil || got.stream.id != "svc03" {
+		t.Fatalf("logs stream = %+v", got.stream)
+	}
+	runCmd(cmd, 50*time.Millisecond)
+	waitFor(t, "follow to open", func() bool { return f.openCount() >= 1 })
+	got.stopLogs()
+}
+
+func TestClickOnImageSelectsAndLoadsItKeepingFocus(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := imagesModel(f)
+	m.focusPane(paneContainers)
+	y := yOf(t, m, "redis")
+	next, _ := m.Update(click(5, y))
+	got := next.(model)
+	want := "docker.io/library/redis@sha256:" + dg(2)
+	if selectedRef(got) != want || got.focus != paneImages || got.source != paneImages {
+		t.Errorf("selected=%q focus=%d source=%d", selectedRef(got), got.focus, got.source)
+	}
+	if !strings.Contains(got.infoBox, want) || len(f.inspected) != 1 || f.inspected[0] != want {
+		t.Errorf("infoBox=%q inspected=%v", got.infoBox, f.inspected)
+	}
+}
+
+func TestClickMapsImageRowsWhenScrolled(t *testing.T) {
+	f := &fakeImages{}
+	for i := 0; i < 40; i++ {
+		f.all = append(f.all, image.Image{Name: fmt.Sprintf("img%02d", i), Tag: "1", Reference: fmt.Sprintf("img%02d:1", i)})
+	}
+	m := imagesModel(f)
+	for i := 0; i < 35; i++ {
+		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+		m = next.(model)
+	}
+	if strings.Contains(ansi.Strip(m.View()), "img00") {
+		t.Fatal("test needs a scrolled list")
+	}
+	_, _, topH, bottomH := m.layout()
+	clicked := 0
+	for y := topH + 3; y < topH+bottomH-1; y++ {
+		line := leftLine(m, y)
+		i := strings.Index(line, "img")
+		if i < 0 {
+			continue
+		}
+		name := line[i : i+5]
+		next, _ := m.Update(click(5, y))
+		if got := selectedRef(next.(model)); got != name+":1" {
+			t.Errorf("click at y=%d on %q selected %q", y, name, got)
+		}
+		clicked++
+	}
+	if clicked < 10 {
+		t.Errorf("only %d rows clicked", clicked)
+	}
+}
+
+func TestClickOnImageHeaderOrEmptyAreaOnlyFocuses(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := imagesModel(f)
+	m.focusPane(paneContainers)
+	m = selectImage(m, sampleImages()[2].Reference)
+	_, _, topH, bottomH := m.layout()
+	for _, y := range []int{topH + 1, topH + 2, topH + bottomH - 3} {
+		n := m
+		next, cmd := n.Update(click(5, y))
+		got := next.(model)
+		if got.focus != paneImages || selectedRef(got) != sampleImages()[2].Reference || cmd != nil || len(f.inspected) != 0 {
+			t.Errorf("y=%d: focus=%d selected=%q cmd=%v inspected=%v", y, got.focus, selectedRef(got), cmd != nil, f.inspected)
+		}
+	}
+}
+
+func TestImageInfoInspectsFullReference(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := imagesModel(f)
+	ref := sampleImages()[1].Reference
+	m = selectImage(m, ref)
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(f.inspected) == 0 || f.inspected[len(f.inspected)-1] != ref || !strings.Contains(next.(model).infoBox, ref) {
+		t.Errorf("inspected = %v", f.inspected)
+	}
+}
+
+func TestDanglingImagesAreMarkedInPane(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := imagesModel(f)
+	if got := m.imageTable.Columns()[0].Title; got != "Images · 2 dangling" {
+		t.Errorf("title = %q", got)
+	}
+	rows := m.imageTable.Rows()
+	if rows[1][0] != "◌ alpine" || rows[1][1] != "<none>" || rows[0][0] != "alpine" || rows[0][1] != "latest" {
+		t.Errorf("rows = %v", rows)
+	}
+	out := ansi.Strip(m.View())
+	if !strings.Contains(out, "◌ alpine") || !strings.Contains(out, "<none>") || !strings.Contains(out, "2 dangling") {
+		t.Errorf("view lacks dangling marks:\n%s", out)
+	}
+
+	m.setImages(sampleImages()[:1])
+	if got := m.imageTable.Columns()[0].Title; got != "Images" {
+		t.Errorf("title without dangling = %q", got)
+	}
+	if strings.Contains(ansi.Strip(m.View()), "dangling") {
+		t.Error("no dangling text expected without dangling images")
+	}
+}
+
+func TestDanglingViewKeepsTerminalSize(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := imagesModel(f)
+	for _, size := range [][2]int{{120, 40}, {80, 24}, {200, 60}, {45, 16}, {40, 10}} {
+		m.resize(size[0], size[1])
+		out := m.View()
+		if lipgloss.Height(out) != size[1] || lipgloss.Width(out) != size[0] {
+			t.Errorf("%v: got %dx%d", size, lipgloss.Width(out), lipgloss.Height(out))
+		}
+		m.confirm = &confirmState{refs: []string{sampleImages()[1].Reference}}
+		out = m.View()
+		if lipgloss.Height(out) != size[1] || lipgloss.Width(out) != size[0] {
+			t.Errorf("%v modal: got %dx%d", size, lipgloss.Width(out), lipgloss.Height(out))
+		}
+		m.confirm = nil
+	}
+}
+
+func TestSetImagesKeepsSelectionByReferenceOrClamps(t *testing.T) {
+	m := imagesModel(&fakeImages{all: sampleImages()})
+	app := sampleImages()[2].Reference
+	m = selectImage(m, app)
+	m.setImages([]image.Image{sampleImages()[3], sampleImages()[2], sampleImages()[0]})
+	if selectedRef(m) != app {
+		t.Errorf("selection = %q, want %q kept", selectedRef(m), app)
+	}
+	m = selectImage(m, sampleImages()[0].Reference) // last row
+	m.setImages(sampleImages()[2:4])
+	if m.imageTable.Cursor() != 1 {
+		t.Errorf("cursor = %d, want clamped to 1", m.imageTable.Cursor())
+	}
+	m.setImages(nil)
+	if _, ok := m.selectedImage(); ok || len(m.imageTable.Rows()) != 0 {
+		t.Error("empty list must have no selection")
+	}
+}
+
+func TestDeleteRefusesImagesThatAreNotDangling(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := imagesModel(f)
+	m = selectImage(m, sampleImages()[0].Reference)
+	next, cmd := m.Update(key("d"))
+	got := next.(model)
+	if got.confirm != nil || cmd != nil || got.infoBox != "Only dangling images can be deleted" || len(f.deletedRefs()) != 0 {
+		t.Errorf("confirm=%v cmd=%v info=%q", got.confirm != nil, cmd != nil, got.infoBox)
+	}
+}
+
+func TestDeleteRefusesImageInUse(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := imagesModel(f)
+	ref := sampleImages()[1].Reference
+	m.setContainers([]container.Container{{ID: "c1", Name: "c1", State: "stopped", Image: ref}})
+	m = selectImage(m, ref)
+	next, cmd := m.Update(key("d"))
+	got := next.(model)
+	if got.confirm != nil || cmd != nil || got.infoBox != "In use by c1" || len(f.deletedRefs()) != 0 {
+		t.Errorf("confirm=%v cmd=%v info=%q", got.confirm != nil, cmd != nil, got.infoBox)
+	}
+}
+
+func TestDeleteWithoutImageOrWithoutDeleteFunc(t *testing.T) {
+	m := imagesModel(&fakeImages{})
+	next, cmd := m.Update(key("d"))
+	if got := next.(model); got.confirm != nil || cmd != nil || got.infoBox != "No image selected" {
+		t.Errorf("empty: confirm=%v info=%q", got.confirm != nil, got.infoBox)
+	}
+}
+
+func TestDeleteConfirmRunsExactReferenceAndRefreshes(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := imagesModel(f)
+	ref := sampleImages()[1].Reference
+	m = selectImage(m, ref)
+
+	next, cmd := m.Update(key("d"))
+	m = next.(model)
+	if m.confirm == nil || cmd != nil || len(f.deletedRefs()) != 0 {
+		t.Fatalf("modal expected, nothing deleted yet: confirm=%v", m.confirm != nil)
+	}
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, ref) || !strings.Contains(view, "y") || !strings.Contains(view, "esc") {
+		t.Errorf("modal lacks reference/keys:\n%s", view)
+	}
+
+	next, cmd = m.Update(key("y"))
+	m = next.(model)
+	if cmd == nil || m.confirm != nil || !m.deleting {
+		t.Fatalf("confirm: cmd=%v confirm=%v deleting=%v", cmd != nil, m.confirm != nil, m.deleting)
+	}
+	if len(f.deletedRefs()) != 0 {
+		t.Fatal("deletion must run in the command, not in Update")
+	}
+
+	// a second d while one runs is ignored
+	next, cmd2 := m.Update(key("d"))
+	if next.(model).confirm != nil || cmd2 != nil {
+		t.Error("d while deleting must be ignored")
+	}
+
+	m = feed(m, cmd)
+	if got := f.deletedRefs(); len(got) != 1 || got[0] != ref {
+		t.Errorf("deleted = %v, want exactly %q", got, ref)
+	}
+	if m.deleting || m.infoBox != "Deleted 1 image" || m.source != paneImages {
+		t.Errorf("deleting=%v info=%q source=%d", m.deleting, m.infoBox, m.source)
+	}
+	if len(m.images) != 3 || f.listCalls != 1 {
+		t.Errorf("images=%d listCalls=%d", len(m.images), f.listCalls)
+	}
+	if selectedRef(m) != sampleImages()[2].Reference {
+		t.Errorf("selection = %q", selectedRef(m))
+	}
+	if m.imageTable.Columns()[0].Title != "Images · 1 dangling" {
+		t.Errorf("title = %q", m.imageTable.Columns()[0].Title)
+	}
+}
+
+func TestDeleteLastRowClampsSelection(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := imagesModel(f)
+	m = selectImage(m, sampleImages()[3].Reference)
+	next, _ := m.Update(key("d"))
+	next, cmd := next.(model).Update(key("y"))
+	m = feed(next.(model), cmd)
+	if m.imageTable.Cursor() != 2 || selectedRef(m) != sampleImages()[2].Reference {
+		t.Errorf("cursor=%d selected=%q", m.imageTable.Cursor(), selectedRef(m))
+	}
+}
+
+func TestDeleteFailureShowsCLIMessage(t *testing.T) {
+	ref := sampleImages()[1].Reference
+	f := &fakeImages{all: sampleImages(), fail: map[string]string{ref: "image is busy"}}
+	m := selectImage(imagesModel(f), ref)
+	next, _ := m.Update(key("d"))
+	next, cmd := next.(model).Update(key("y"))
+	m = feed(next.(model), cmd)
+	if m.infoBox != "Failed to delete "+ref+": image is busy" || m.deleting || len(m.images) != 4 {
+		t.Errorf("info=%q deleting=%v images=%d", m.infoBox, m.deleting, len(m.images))
+	}
+}
+
+func TestDeleteResultReplacesShownImageInfo(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := imagesModel(f)
+	ref := sampleImages()[1].Reference
+	m = selectImage(m, ref)
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(model)
+	if !strings.Contains(m.infoBox, "Name: "+ref) {
+		t.Fatalf("info = %q", m.infoBox)
+	}
+	next, _ = m.Update(key("d"))
+	next, cmd := next.(model).Update(key("y"))
+	m = feed(next.(model), cmd)
+	if strings.Contains(m.infoBox, "Name:") || m.infoBox != "Deleted 1 image" {
+		t.Errorf("info = %q", m.infoBox)
+	}
+}
+
+func TestConfirmCancelAndIgnoredKeys(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	open := func() model {
+		m := selectImage(imagesModel(f), sampleImages()[1].Reference)
+		next, _ := m.Update(key("d"))
+		return next.(model)
+	}
+	for name, k := range map[string]tea.Msg{"n": key("n"), "esc": tea.KeyMsg{Type: tea.KeyEsc}} {
+		next, cmd := open().Update(k)
+		if got := next.(model); got.confirm != nil || cmd != nil || got.deleting {
+			t.Errorf("%s: confirm=%v cmd=%v deleting=%v", name, got.confirm != nil, cmd != nil, got.deleting)
+		}
+	}
+	for name, k := range map[string]tea.Msg{
+		"x": key("x"), "enter": tea.KeyMsg{Type: tea.KeyEnter}, "tab": tea.KeyMsg{Type: tea.KeyTab},
+		"down": tea.KeyMsg{Type: tea.KeyDown}, "d": key("d"), "p": key("p"), "?": key("?"), "q": key("q"), "Y": key("Y"),
+	} {
+		m := open()
+		cursor := m.imageTable.Cursor()
+		next, cmd := m.Update(k)
+		got := next.(model)
+		if got.confirm == nil || cmd != nil || got.deleting || got.focus != paneImages || got.imageTable.Cursor() != cursor || got.showHelp {
+			t.Errorf("%s: not ignored (confirm=%v cmd=%v focus=%d cursor=%d help=%v)", name, got.confirm != nil, cmd != nil, got.focus, got.imageTable.Cursor(), got.showHelp)
+		}
+	}
+	if len(f.deletedRefs()) != 0 {
+		t.Errorf("nothing may be deleted: %v", f.deletedRefs())
+	}
+	// ctrl+c quits even with the modal open
+	_, cmd := open().Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil {
+		t.Fatal("ctrl+c must quit")
+	}
+	if _, ok := runCmd(cmd, 100*time.Millisecond)[0].(tea.QuitMsg); !ok {
+		t.Error("ctrl+c must produce QuitMsg")
+	}
+}
+
+func TestConfirmModalBlocksMouse(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := selectImage(imagesModel(f), sampleImages()[1].Reference)
+	next, _ := m.Update(key("d"))
+	m = next.(model)
+	leftW, _, _, _ := m.layout()
+	for _, c := range []tea.MouseMsg{click(5, 3), click(leftW+5, 5), click(5, m.height-3), {X: 5, Y: 5, Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress}} {
+		next, cmd := m.Update(c)
+		got := next.(model)
+		if got.confirm == nil || cmd != nil || got.focus != paneImages || got.source != m.source || got.imageTable.Cursor() != m.imageTable.Cursor() {
+			t.Errorf("mouse %+v not ignored", c)
+		}
+	}
+}
+
+func TestHelpModalBlocksClicks(t *testing.T) {
+	m := uiModel(5)
+	m.showHelp = true
+	next, cmd := m.Update(click(5, yOf(t, uiModel(5), "svc03")))
+	got := next.(model)
+	if cmd != nil || got.focus != paneContainers || got.source != paneContainers || got.infoBox != "" {
+		t.Errorf("help must ignore clicks: focus=%d info=%q", got.focus, got.infoBox)
+	}
+}
+
+func TestPruneDeletesOnlyFreeDanglingAndReportsSkipped(t *testing.T) {
+	imgs := sampleImages()
+	imgs = append(imgs, image.Image{Name: "web", Tag: "<none>", Reference: "docker.io/library/web@sha256:" + dg(3), Dangling: true})
+	busy := imgs[4].Reference
+	f := &fakeImages{all: imgs}
+	m := imagesModel(f)
+	m.setContainers([]container.Container{{ID: "c9", Name: "c9", State: "running", Image: busy}})
+	m = selectImage(m, imgs[2].Reference)
+
+	next, cmd := m.Update(key("p"))
+	m = next.(model)
+	if m.confirm == nil || cmd != nil {
+		t.Fatal("modal expected")
+	}
+	view := ansi.Strip(m.View())
+	for _, want := range []string{imgs[1].Reference, imgs[3].Reference, "2", "1 in use, skipped"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("modal lacks %q:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, busy) {
+		t.Error("in-use image must not be listed for deletion")
+	}
+	next, cmd = m.Update(key("y"))
+	m = feed(next.(model), cmd)
+	if got := f.deletedRefs(); len(got) != 2 || got[0] != imgs[1].Reference || got[1] != imgs[3].Reference {
+		t.Errorf("deleted = %v", got)
+	}
+	if m.infoBox != "Deleted 2 images\nSkipped 1 in use" {
+		t.Errorf("info = %q", m.infoBox)
+	}
+	if selectedRef(m) != imgs[2].Reference || len(m.images) != 3 {
+		t.Errorf("selected=%q images=%d", selectedRef(m), len(m.images))
+	}
+}
+
+func TestPruneReportsPartialFailuresPerImage(t *testing.T) {
+	imgs := sampleImages()
+	f := &fakeImages{all: imgs, fail: map[string]string{imgs[3].Reference: "boom"}}
+	m := imagesModel(f)
+	next, _ := m.Update(key("p"))
+	next, cmd := next.(model).Update(key("y"))
+	m = feed(next.(model), cmd)
+	want := "Deleted 1 image\nFailed to delete " + imgs[3].Reference + ": boom"
+	if m.infoBox != want {
+		t.Errorf("info = %q, want %q", m.infoBox, want)
+	}
+	if len(m.images) != 3 {
+		t.Errorf("images = %d", len(m.images))
+	}
+}
+
+func TestPruneWithoutCandidatesShowsMessage(t *testing.T) {
+	f := &fakeImages{all: sampleImages()[:1]}
+	m := imagesModel(f)
+	next, cmd := m.Update(key("p"))
+	if got := next.(model); got.confirm != nil || cmd != nil || got.infoBox != "No dangling images" {
+		t.Errorf("none: confirm=%v info=%q", got.confirm != nil, got.infoBox)
+	}
+
+	f = &fakeImages{all: sampleImages()}
+	m = imagesModel(f)
+	m.setContainers([]container.Container{
+		{ID: "a", Name: "a", Image: sampleImages()[1].Reference},
+		{ID: "b", Name: "b", Image: sampleImages()[3].Reference},
+	})
+	next, cmd = m.Update(key("p"))
+	if got := next.(model); got.confirm != nil || cmd != nil || got.infoBox != "All 2 dangling images are in use" || len(f.deletedRefs()) != 0 {
+		t.Errorf("all in use: confirm=%v info=%q", got.confirm != nil, got.infoBox)
+	}
+}
+
+func TestDeleteKeysOnlyActInImagesPane(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	for _, p := range []pane{paneContainers, paneInfo} {
+		m := imagesModel(f)
+		m.setContainers(uiContainers(3))
+		m.focusPane(p)
+		m = selectImage(m, sampleImages()[1].Reference)
+		for _, k := range []string{"d", "p"} {
+			next, _ := m.Update(key(k))
+			if got := next.(model); got.confirm != nil || got.infoBox != "" || got.deleting {
+				t.Errorf("pane %d key %s: confirm=%v info=%q", p, k, got.confirm != nil, got.infoBox)
+			}
+		}
+	}
+	// d is not intercepted in the containers pane: the table still gets it
+	m := uiModel(30)
+	before := m.containersTable.Cursor()
+	next, _ := m.Update(key("d"))
+	if next.(model).containersTable.Cursor() == before {
+		t.Error("d must still reach the containers table (half page down)")
+	}
+}
+
+func TestStartStopRestartStillIgnoreImagesPane(t *testing.T) {
+	m := imagesModel(&fakeImages{all: sampleImages()})
+	m.setContainers(uiContainers(3))
+	for _, k := range []string{keyStart, keyStop, keyRestart} {
+		next, cmd := m.Update(key(k))
+		if got := next.(model); cmd != nil || len(got.pending) != 0 {
+			t.Errorf("%s in images pane: cmd=%v pending=%v", k, cmd != nil, got.pending)
+		}
+	}
+}
+
+func TestHelpListsDeleteAndClickShortcuts(t *testing.T) {
+	out := ansi.Strip(helpModal(120, 50))
+	for _, want := range []string{"Delete selected dangling image", "Delete all dangling images", "Images", "click a row"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("help lacks %q", want)
+		}
 	}
 }
