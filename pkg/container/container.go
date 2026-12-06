@@ -27,6 +27,11 @@ type Container struct {
 	// StartedAt changes every time the container starts, so a restart can be
 	// detected by comparing it between two list refreshes.
 	StartedAt string
+
+	// Volumes are the names of the named volumes the container mounts (in any
+	// state), without duplicates, in mount order. Bind and tmpfs mounts are
+	// not listed.
+	Volumes []string
 }
 
 // Compose labels set by docker compose / container-compose.
@@ -87,7 +92,30 @@ type listEntryRaw struct {
 		Image  struct {
 			Reference string `json:"reference"`
 		} `json:"image"`
+		Mounts []struct {
+			Type struct {
+				Volume *struct {
+					Name string `json:"name"`
+				} `json:"volume"`
+			} `json:"type"`
+		} `json:"mounts"`
 	} `json:"configuration"`
+}
+
+// volumeNames returns the named volumes of the mounts: bind (virtiofs) and
+// tmpfs mounts have no "volume" entry. Order is kept, duplicates dropped.
+func volumeNames(e listEntryRaw) []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, mt := range e.Configuration.Mounts {
+		v := mt.Type.Volume
+		if v == nil || v.Name == "" || seen[v.Name] {
+			continue
+		}
+		seen[v.Name] = true
+		names = append(names, v.Name)
+	}
+	return names
 }
 
 // ParseList parses the output of `container list --all --format json`.
@@ -107,6 +135,7 @@ func ParseList(data []byte) ([]Container, error) {
 			Image:     e.Configuration.Image.Reference,
 			Project:   e.Configuration.Labels[labelComposeProject],
 			Service:   e.Configuration.Labels[labelComposeService],
+			Volumes:   volumeNames(e),
 		}
 		// a service name without a project is not a compose group
 		if c.Project != "" && c.Service != "" {

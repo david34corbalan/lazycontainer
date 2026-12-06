@@ -22,6 +22,7 @@ import (
 
 	container "lazycontainer/pkg/container"
 	image "lazycontainer/pkg/image"
+	volume "lazycontainer/pkg/volume"
 )
 
 // pane identifies one of the three panels.
@@ -32,6 +33,11 @@ const (
 	paneImages
 	paneInfo
 	paneCount
+
+	// paneVolumes is only a value of model.source: the details panel shows a
+	// volume. Volumes live in the images pane (paneImages), never take focus
+	// on their own.
+	paneVolumes = paneCount
 )
 
 // paneStyle draws the focused panel with a thick, bright border so it stands
@@ -70,6 +76,22 @@ type model struct {
 	confirm      *confirmState // deletion waiting for y/n; while set it owns the keyboard
 	deleting     bool          // a deletion is running
 
+	// pane 2 shows the images or, with volumesView, the volumes. In-use state
+	// is never stored here: it is computed from containers at render time.
+	volumesView bool
+	volumeTable table.Model
+	volumes     []volume.Volume
+	volShown    []table.Row     // rows given to volumeTable, to skip redraws
+	volLoaded   bool            // a list answer arrived
+	volLoading  bool            // a list is being read
+	volErr      string          // last list error, "" when it worked
+	volGen      int             // bumped per list request / deletion, drops stale answers
+	marked      map[string]bool // volume names marked with space (copy before writing)
+
+	listVolumes   func() ([]volume.Volume, error)
+	deleteVolumes func(names ...string) error
+	volConfirm    *volConfirmState // volume deletion waiting for y/n; owns the keyboard like confirm
+
 	infoBox string
 
 	containerTab string
@@ -104,7 +126,7 @@ type model struct {
 	width  int
 	height int
 
-	showHelp bool
+	menu *menuState // keybindings menu, nil while closed
 
 	// focus is the panel that receives keys. source is the table whose
 	// selection the info panel shows (the info panel itself never changes it).
@@ -473,7 +495,7 @@ func (m model) selRange() (r1, c1, r2, c2 int, ok bool) {
 
 // logsTextVisible reports whether the logs rows are on screen.
 func (m model) logsTextVisible() bool {
-	return m.logsActive() && !m.showHelp && (len(m.logLines) > 0 || m.logsErr != "")
+	return m.logsActive() && m.menu == nil && (len(m.logLines) > 0 || m.logsErr != "")
 }
 
 // logOrigin is the screen cell of the first logs cell: left column, panel
@@ -621,11 +643,16 @@ func (m *model) focusPane(p pane) tea.Cmd {
 	m.focus = p
 	m.containersTable.Blur()
 	m.imageTable.Blur()
+	m.volumeTable.Blur()
 	switch p {
 	case paneContainers:
 		m.containersTable.Focus()
 	case paneImages:
-		m.imageTable.Focus()
+		if m.volumesView {
+			m.volumeTable.Focus()
+		} else {
+			m.imageTable.Focus()
+		}
 	}
 	return nil
 }
@@ -864,6 +891,7 @@ func (m *model) setContainers(containers []container.Container) {
 		prevHeader, onHeader = m.rows[i].group, true
 	}
 	m.containers = containers
+	m.refreshVolumeRows() // in-use state follows the containers
 	var tableRows []table.Row
 	m.rows, tableRows = buildGroupRows(containers, m.pending, m.collapsed)
 	if reflect.DeepEqual(tableRows, m.shownRows) {
@@ -1016,8 +1044,11 @@ func (m *model) resize(width, height int) {
 
 	m.containersTable.SetColumns(tableColumns(m.containersTable.Columns(), leftWidth-2, leftWidth-2-14))
 	m.imageTable.SetColumns(tableColumns(m.imageTable.Columns(), leftWidth-2, (leftWidth-2)*6/10))
+	// the status column ("○ unused") needs 8 cells: names get the rest
+	m.volumeTable.SetColumns(tableColumns(m.volumeTable.Columns(), leftWidth-2, leftWidth-2-12))
 	m.containersTable.SetHeight(max(3, topHeight-2))
 	m.imageTable.SetHeight(max(3, bottomHeight-2))
+	m.volumeTable.SetHeight(max(3, bottomHeight-2))
 
 	// info box: border (2) + horizontal padding (4); tabs row (1) + border (2)
 	// 1 column is reserved for the scrollbar
@@ -1106,8 +1137,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.fetchStatsCmd()
 	case tea.MouseMsg:
-		if m.showHelp || m.confirm != nil {
+		if m.confirm != nil || m.volConfirm != nil {
 			return m, nil
+		}
+		if m.menu != nil {
+			return m.menuMouse(msg)
 		}
 		if m.logDrag && (msg.Action == tea.MouseActionMotion || msg.Action == tea.MouseActionRelease) {
 			return m, m.logsMouse(msg)
@@ -1119,7 +1153,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress {
 			if p == paneContainers || p == paneImages {
-				return m, m.clickList(p, msg.Y)
+				return m, m.clickList(p, msg.X, msg.Y)
 			}
 			cmd = m.focusPane(p)
 			if p == paneInfo && m.logsTextVisible() {
@@ -1188,32 +1222,55 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setImages(msg.images)
 		}
 		return m, nil
+	case volumesListMsg:
+		if msg.gen != m.volGen {
+			return m, nil // answer of a list that was replaced
+		}
+		m.volLoading = false
+		if msg.err != nil {
+			m.volErr = msg.err.Error()
+			m.volumeNotice("Error listing volumes: " + m.volErr)
+			m.refreshVolumeRows()
+			return m, nil
+		}
+		m.volErr = ""
+		m.setVolumes(msg.volumes)
+		return m, nil
+	case volumesDeletedMsg:
+		m.deleting = false
+		m.volLoading = false
+		m.volumeNotice(msg.summary())
+		if msg.listErr == nil {
+			m.volErr = ""
+			m.setVolumes(msg.volumes)
+		} else {
+			m.refreshVolumeRows()
+		}
+		return m, nil
 	case tea.KeyMsg:
-		if m.confirm != nil {
+		if m.confirm != nil || m.volConfirm != nil {
 			switch msg.String() {
 			case "y":
+				if m.volConfirm != nil {
+					return m, m.runVolConfirm()
+				}
 				return m, m.runConfirm()
 			case "n", "esc":
 				m.confirm = nil
+				m.volConfirm = nil
 			case "ctrl+c":
 				m.stopLogs()
 				return m, tea.Quit
 			}
 			return m, nil
 		}
-		if m.showHelp {
-			switch msg.String() {
-			case keyHelp, "esc":
-				m.showHelp = false
-			case "q", "ctrl+c":
-				m.stopLogs()
-				return m, tea.Quit
-			}
-			return m, nil
+		if m.menu != nil {
+			return m.menuKey(msg)
 		}
 		switch msg.String() {
 		case keyHelp:
-			m.showHelp = true
+			m.menu = &menuState{}
+			m.menuSync()
 			return m, nil
 		case keyStart, keyStop, keyRestart:
 			if m.focus == paneImages {
@@ -1243,6 +1300,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.deleting {
 				return m, nil // one deletion at a time
 			}
+			if m.volumesView {
+				if msg.String() == keyDelete {
+					m.askDeleteVolumes()
+				}
+				return m, nil // p (prune) does nothing for volumes
+			}
 			if msg.String() == keyDelete {
 				m.askDeleteSelected()
 			} else {
@@ -1254,6 +1317,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// (where it is PageDown). Other panes keep their own behavior.
 			if m.focus == paneContainers {
 				return m, m.toggleGroup()
+			}
+			if m.focus == paneImages && m.volumesView {
+				m.toggleMark()
+				return m, nil
 			}
 		case "esc":
 			if m.focus == paneInfo && (m.logSel || m.logDrag) {
@@ -1267,21 +1334,31 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q", "ctrl+c":
 			m.stopLogs()
 			return m, tea.Quit
-		case "left", "right":
-			// tabs belong to containers: usable from the containers list or
-			// from the details panel while it shows a container
-			if m.focus == paneContainers || (m.focus == paneInfo && m.source == paneContainers) {
-				dir := 1
-				if msg.String() == "left" {
-					dir = -1
-				}
+		case "left", "right", "[", "]":
+			// the same keys switch the tabs of every tabbed panel. Pane 2 has
+			// Images/Volumes; the container tabs work from the details panel
+			// while it shows a container, and left/right also from the
+			// containers list (pane 1 has no tabs of its own: [ ] do nothing).
+			s := msg.String()
+			dir := 1
+			if s == "left" || s == "[" {
+				dir = -1
+			}
+			switch {
+			case m.focus == paneImages:
+				return m, m.switchPane2Tab(m.pane2Index() + dir)
+			case (m.focus == paneContainers && (s == "left" || s == "right")) || (m.focus == paneInfo && m.source == paneContainers):
 				m.source = paneContainers
 				return m, m.cycleTab(dir)
 			}
 		case "enter":
 			switch m.focus {
 			case paneImages:
-				m.loadImageInfo()
+				if m.volumesView {
+					m.loadVolumeInfo()
+				} else {
+					m.loadImageInfo()
+				}
 			case paneContainers:
 				return m, m.openSelectedContainer()
 			case paneInfo:
@@ -1303,7 +1380,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmd = tea.Batch(cmd, m.startStats())
 		}
 	case paneImages:
-		m.imageTable, cmd = m.imageTable.Update(msg)
+		if m.volumesView {
+			m.volumeTable, cmd = m.volumeTable.Update(msg)
+		} else {
+			m.imageTable, cmd = m.imageTable.Update(msg)
+		}
 	case paneInfo:
 		if m.source == paneContainers && m.containerTab == containerLogsTab {
 			m.logsViewport, cmd = m.logsViewport.Update(msg)
@@ -1349,13 +1430,20 @@ func tableRowAt(t table.Model, line int) (int, bool) {
 
 // clickList handles a left press in the containers or images pane: it
 // focuses the pane and, on a data row, opens that row like enter does. A
-// project header, the table title or the empty space only focus the pane.
-func (m *model) clickList(p pane, y int) tea.Cmd {
+// project header, the table title or the empty space only focus the pane. A
+// press on a tab label in the top border of pane 2 switches to that tab.
+func (m *model) clickList(p pane, x, y int) tea.Cmd {
 	m.focusPane(p)
 	_, _, topH, _ := m.layout()
 	top := 0
 	if p == paneImages {
 		top = topH
+		if y == top {
+			if idx, ok := tabAt(m.pane2Spans(), x); ok {
+				return m.switchPane2Tab(idx)
+			}
+			return nil
+		}
 	}
 	switch p {
 	case paneContainers:
@@ -1366,6 +1454,15 @@ func (m *model) clickList(p pane, y int) tea.Cmd {
 		m.containersTable.SetCursor(i)
 		return m.openSelectedContainer()
 	case paneImages:
+		if m.volumesView {
+			i, ok := tableRowAt(m.volumeTable, y-top-1)
+			if !ok || i >= len(m.volumes) {
+				return nil
+			}
+			m.volumeTable.SetCursor(i)
+			m.loadVolumeInfo()
+			return nil
+		}
 		i, ok := tableRowAt(m.imageTable, y-top-1)
 		if !ok || i >= len(m.images) {
 			return nil
@@ -1442,15 +1539,28 @@ func (m model) View() string {
 	if m.confirm != nil {
 		return confirmModal(m.width, m.height, *m.confirm)
 	}
-	if m.showHelp {
-		return helpModal(m.width, m.height)
+	if m.volConfirm != nil {
+		return volumeConfirmModal(m.width, m.height, *m.volConfirm)
+	}
+	if m.menu != nil {
+		return m.menuView()
 	}
 
 	_, rightWidth, topHeight, bottomHeight := m.layout()
 
+	pane2 := m.imageTable.View()
+	if m.volumesView {
+		pane2 = m.volumeTable.View()
+	}
+	leftWidth, _, _, _ := m.layout()
+	box2 := paneStyle(m.focus == paneImages).Height(bottomHeight - 2).MaxHeight(bottomHeight).Render(pane2)
+	// the tabs live in the top border: only its first line is replaced
+	if first, rest, ok := strings.Cut(box2, "\n"); ok && lipgloss.Width(first) == leftWidth {
+		box2 = borderTabsLine(leftWidth, pane2Tabs, m.pane2Index(), m.focus == paneImages) + "\n" + rest
+	}
 	tables := lipgloss.JoinVertical(lipgloss.Left,
 		paneStyle(m.focus == paneContainers).Height(topHeight-2).MaxHeight(topHeight).Render(m.containersTable.View()),
-		paneStyle(m.focus == paneImages).Height(bottomHeight-2).MaxHeight(bottomHeight).Render(m.imageTable.View()),
+		box2,
 	)
 
 	infoBoxStyle := paneStyle(m.focus == paneInfo).
@@ -1593,7 +1703,7 @@ func (m model) containerTabs() string {
 			headers = append(headers, inactiveTab.Render(t))
 		}
 	}
-	headers = append(headers, inactiveTab.Render(keyHelp+" help"))
+	headers = append(headers, inactiveTab.Render(keyHelp+" keys"))
 	if m.logNotice != "" && m.logsActive() {
 		// room left in the panel (width - border - padding), minus the tabs
 		_, rightWidth, _, _ := m.layout()
@@ -1643,7 +1753,7 @@ func main() {
 	}
 
 	imageColumns := []table.Column{
-		{Title: "Images", Width: 10},
+		{Title: nameTitle, Width: 10},
 		{Title: "", Width: 25},
 	}
 
@@ -1665,9 +1775,30 @@ func main() {
 		Bold(false)
 	imageTable.SetStyles(styleImages)
 
+	// Volumes table (pane 2, second tab)
+	volumeTable := table.New(
+		table.WithColumns([]table.Column{{Title: nameTitle, Width: 10}, {Title: "", Width: 25}}),
+		table.WithFocused(false),
+		table.WithHeight(5),
+	)
+	styleVolumes := table.DefaultStyles()
+	styleVolumes.Header = styleVolumes.Header.
+		BorderStyle(lipgloss.NormalBorder()).
+		BorderForeground(lipgloss.Color("240")).
+		BorderBottom(true).
+		Bold(true)
+	styleVolumes.Selected = styleVolumes.Selected.
+		Foreground(lipgloss.Color("229")).
+		Background(lipgloss.Color("201")).
+		Bold(false)
+	volumeTable.SetStyles(styleVolumes)
+
 	m := model{
 		containersTable: containersTable,
 		imageTable:      imageTable,
+		volumeTable:     volumeTable,
+		listVolumes:     volume.ListAll,
+		deleteVolumes:   volume.Delete,
 		containerTab:    containerInfoTab,
 		logsViewport:    viewport.New(infoBoxWidth, infoBoxRows),
 		follow:          container.FollowLogs,
@@ -1689,14 +1820,6 @@ func main() {
 	}
 }
 
-// shortcut is the single source of truth for key bindings: the help modal is
-// generated from this list, so adding a shortcut here documents it.
-type shortcut struct {
-	keys  string
-	desc  string
-	group string
-}
-
 const (
 	keyHelp    = "?"
 	keyRestart = "r"
@@ -1707,44 +1830,6 @@ const (
 	keyDelete    = "d"
 	keyDeleteAll = "p"
 )
-
-var shortcuts = []shortcut{
-	{"↑/↓", "Move selection / scroll logs", "Navigation"},
-	{"tab, shift+tab", "Next / previous panel", "Navigation"},
-	{"click", "Focus a panel, or click a row to open it", "Navigation"},
-	{"enter", "Load details of the selection", "Navigation"},
-	{"←/→", "Switch Info / Logs / Stats tab", "Navigation"},
-	{"drag", "Select logs text and copy it", "Logs"},
-	{"esc", "Clear the logs selection", "Logs"},
-	{"space", "Collapse / expand project group", "Container"},
-	{keyStart, "Start container", "Container"},
-	{keyStop, "Stop container", "Container"},
-	{keyRestart, "Restart container", "Container"},
-	{keyDelete, "Delete selected dangling image", "Images"},
-	{keyDeleteAll, "Delete all dangling images", "Images"},
-	{keyHelp, "Show / hide this help", "General"},
-	{"q, ctrl+c", "Quit", "General"},
-}
-
-func helpModal(width, height int) string {
-	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Render("Keyboard shortcuts")
-	keyStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("57")).Bold(true).Width(16)
-	groupStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Bold(true)
-
-	var b strings.Builder
-	b.WriteString(title + "\n")
-	last := ""
-	for _, s := range shortcuts {
-		if s.group != last {
-			b.WriteString("\n" + groupStyle.Render(s.group) + "\n")
-			last = s.group
-		}
-		b.WriteString(keyStyle.Render(s.keys) + s.desc + "\n")
-	}
-	b.WriteString("\n" + groupStyle.Render("esc or ? to close"))
-
-	return placeModal(width, height, b.String())
-}
 
 // placeModal draws content in a rounded box centered on the terminal. The
 // result never exceeds width x height.
@@ -1813,9 +1898,9 @@ func imageRows(images []image.Image) ([]table.Row, string) {
 		}
 		rows[i] = table.Row{name, im.Tag}
 	}
-	title := "Images"
+	title := nameTitle
 	if dangling > 0 {
-		title = fmt.Sprintf("Images · %d dangling", dangling)
+		title = fmt.Sprintf("%s · %d dangling", nameTitle, dangling)
 	}
 	return rows, title
 }
@@ -1871,30 +1956,38 @@ type confirmState struct {
 	skipped int      // dangling images left alone because a container uses them
 }
 
-// askDeleteSelected prepares the deletion of the selected image: only a
-// dangling image that no container uses may go.
-func (m *model) askDeleteSelected() {
+// imageDeleteBlock says why the selected image cannot be deleted ("" when it
+// can): only a dangling image that no container uses may go. It has no side
+// effects, so the keybindings menu can use it too.
+func (m model) imageDeleteBlock() (image.Image, string) {
 	im, ok := m.selectedImage()
 	switch {
 	case !ok:
-		m.imageNotice("No image selected")
+		return im, "No image selected"
 	case !im.Dangling:
-		m.imageNotice("Only dangling images can be deleted")
-	default:
-		if id, used := m.imageUser(im.Reference); used {
-			m.imageNotice("In use by " + id)
-			return
-		}
-		m.confirm = &confirmState{refs: []string{im.Reference}}
+		return im, "Only dangling images can be deleted"
 	}
+	if id, used := m.imageUser(im.Reference); used {
+		return im, "In use by " + id
+	}
+	return im, ""
 }
 
-// askDeleteDangling prepares the deletion of every dangling image that no
-// container uses. It deletes one by one: `image prune` would also remove the
-// ones in use.
-func (m *model) askDeleteDangling() {
-	var refs []string
-	dangling := 0
+// askDeleteSelected prepares the deletion of the selected image.
+func (m *model) askDeleteSelected() {
+	im, why := m.imageDeleteBlock()
+	if why != "" {
+		m.imageNotice(why)
+		return
+	}
+	m.confirm = &confirmState{refs: []string{im.Reference}}
+}
+
+// danglingPlan returns the references of the dangling images that no
+// container uses, how many dangling images exist and, when there is nothing to
+// delete, the reason. It deletes one by one: `image prune` would also remove
+// the ones in use.
+func (m model) danglingPlan() (refs []string, dangling int, reason string) {
 	for _, im := range m.images {
 		if !im.Dangling {
 			continue
@@ -1906,14 +1999,24 @@ func (m *model) askDeleteDangling() {
 	}
 	switch {
 	case dangling == 0:
-		m.imageNotice("No dangling images")
+		reason = "No dangling images"
 	case len(refs) == 0 && dangling == 1:
-		m.imageNotice("The dangling image is in use")
+		reason = "The dangling image is in use"
 	case len(refs) == 0:
-		m.imageNotice(fmt.Sprintf("All %d dangling images are in use", dangling))
-	default:
-		m.confirm = &confirmState{refs: refs, skipped: dangling - len(refs)}
+		reason = fmt.Sprintf("All %d dangling images are in use", dangling)
 	}
+	return refs, dangling, reason
+}
+
+// askDeleteDangling prepares the deletion of every dangling image that no
+// container uses.
+func (m *model) askDeleteDangling() {
+	refs, dangling, why := m.danglingPlan()
+	if why != "" {
+		m.imageNotice(why)
+		return
+	}
+	m.confirm = &confirmState{refs: refs, skipped: dangling - len(refs)}
 }
 
 // runConfirm starts the confirmed deletion. Usage is checked again: a
@@ -2020,4 +2123,1219 @@ func confirmModal(width, height int, c confirmState) string {
 	hint := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Bold(true)
 	b.WriteString("\n" + hint.Render(line("y confirm   n or esc cancel")))
 	return placeModal(width, height, b.String())
+}
+
+// --- volumes ---
+
+const (
+	// nameTitle heads the first column of the pane 2 tables: the tab in the
+	// border says which list it is. The header row is kept (not removed)
+	// because tableRowAt, clicks and tableColumns depend on its geometry.
+	nameTitle  = "Name"
+	markedMark = "✓ "
+	unmarked   = "  "
+	dotInUse   = "● in use"
+	dotUnused  = "○ unused"
+)
+
+// volumeUsage returns the containers, in any state, that mount the named
+// volume, sorted by ID. A volume is in use as soon as one container mounts it,
+// running or not: the CLI refuses to delete it then.
+func volumeUsage(containers []container.Container, name string) []container.Container {
+	var users []container.Container
+	for _, c := range containers {
+		for _, v := range c.Volumes {
+			if v == name {
+				users = append(users, c)
+				break
+			}
+		}
+	}
+	sort.SliceStable(users, func(a, b int) bool { return users[a].ID < users[b].ID })
+	return users
+}
+
+// volumeUsers returns the IDs of the containers that mount the volume, sorted.
+func volumeUsers(containers []container.Container, name string) []string {
+	var ids []string
+	for _, c := range volumeUsage(containers, name) {
+		ids = append(ids, c.ID)
+	}
+	return ids
+}
+
+// volumeRows builds the table rows and the title of the first column, in the
+// CLI's order. The status comes from the given containers.
+func volumeRows(vols []volume.Volume, containers []container.Container, marked map[string]bool) ([]table.Row, string) {
+	rows := make([]table.Row, len(vols))
+	unused := 0
+	for i, v := range vols {
+		mark, status := unmarked, dotInUse
+		if marked[v.Name] {
+			mark = markedMark
+		}
+		if len(volumeUsers(containers, v.Name)) == 0 {
+			status = dotUnused
+			unused++
+		}
+		rows[i] = table.Row{mark + v.Name, status}
+	}
+	title := nameTitle
+	if unused > 0 {
+		title = fmt.Sprintf("%s · %d unused", nameTitle, unused)
+	}
+	return rows, title
+}
+
+// refreshVolumeRows redraws the volume table from the current list, containers
+// and marks. The cursor stays where it is (clamped).
+func (m *model) refreshVolumeRows() {
+	cols := m.volumeTable.Columns()
+	if len(cols) == 0 {
+		return
+	}
+	rows, title := volumeRows(m.volumes, m.containers, m.marked)
+	if len(m.volumes) == 0 {
+		switch {
+		case m.volLoading:
+			rows = []table.Row{{"Loading volumes...", ""}}
+		case m.volErr != "":
+			rows = []table.Row{{"Could not list volumes", ""}}
+		default:
+			rows = []table.Row{{"No volumes", ""}}
+		}
+	}
+	if cols[0].Title != title {
+		cols = append([]table.Column(nil), cols...) // never write into a slice other copies of the model share
+		cols[0].Title = title
+		m.volumeTable.SetColumns(cols)
+	}
+	if !reflect.DeepEqual(rows, m.volShown) {
+		m.volShown = rows
+		m.volumeTable.SetRows(rows)
+	}
+	if m.volumeTable.Cursor() >= len(rows) {
+		m.volumeTable.SetCursor(len(rows) - 1)
+	}
+}
+
+// selectedVolume returns the volume under the cursor of the volume table.
+func (m model) selectedVolume() (volume.Volume, bool) {
+	i := m.volumeTable.Cursor()
+	if i < 0 || i >= len(m.volumes) {
+		return volume.Volume{}, false
+	}
+	return m.volumes[i], true
+}
+
+// setVolumes replaces the list. The cursor stays on the same name, or keeps
+// its index (clamped) when it is gone; marks of vanished volumes are dropped.
+func (m *model) setVolumes(vols []volume.Volume) {
+	prev, hadPrev := m.selectedVolume()
+	idx := m.volumeTable.Cursor()
+	m.volumes, m.volLoaded = vols, true
+
+	if len(m.marked) > 0 {
+		exists := make(map[string]bool, len(vols))
+		for _, v := range vols {
+			exists[v.Name] = true
+		}
+		kept := make(map[string]bool, len(m.marked))
+		for n := range m.marked {
+			if exists[n] {
+				kept[n] = true
+			}
+		}
+		m.marked = kept
+	}
+	m.refreshVolumeRows()
+	if len(vols) == 0 {
+		m.volumeTable.SetCursor(0)
+		return
+	}
+	cursor := min(max(idx, 0), len(vols)-1)
+	if hadPrev {
+		for i, v := range vols {
+			if v.Name == prev.Name {
+				cursor = i
+				break
+			}
+		}
+	}
+	m.volumeTable.SetCursor(cursor)
+}
+
+// toggleMark marks or unmarks the volume under the cursor.
+func (m *model) toggleMark() {
+	v, ok := m.selectedVolume()
+	if !ok {
+		return
+	}
+	marked := make(map[string]bool, len(m.marked)+1)
+	for n := range m.marked {
+		marked[n] = true
+	}
+	if marked[v.Name] {
+		delete(marked, v.Name)
+	} else {
+		marked[v.Name] = true
+	}
+	m.marked = marked
+	m.refreshVolumeRows()
+}
+
+// volumeNotice shows a message about volumes in the details panel.
+func (m *model) volumeNotice(msg string) {
+	m.source = paneVolumes
+	m.infoBox = msg
+}
+
+// volumesListMsg is the answer of listVolumesCmd.
+type volumesListMsg struct {
+	gen     int
+	volumes []volume.Volume
+	err     error
+}
+
+func listVolumesCmd(gen int, list func() ([]volume.Volume, error)) tea.Cmd {
+	return func() tea.Msg {
+		if list == nil {
+			return volumesListMsg{gen: gen, err: errors.New("listing is not available")}
+		}
+		vols, err := list()
+		return volumesListMsg{gen: gen, volumes: vols, err: err}
+	}
+}
+
+// pane2Tabs are the tabs of pane 2, in order. Index 0 is the images view and
+// index 1 the volumes view (model.volumesView). To add a tab: append its name
+// here, make pane2Index return its index, draw its table in View, and extend
+// switchPane2Tab (and the table switch in focusPane/update).
+var pane2Tabs = []string{"Images", "Volumes"}
+
+// pane2Index is the active tab of pane 2.
+func (m model) pane2Index() int {
+	if m.volumesView {
+		return 1
+	}
+	return 0
+}
+
+// pane2Spans is where the tab labels sit in the top border of pane 2.
+func (m model) pane2Spans() []tabSpan {
+	leftW, _, _, _ := m.layout()
+	return borderTabSpans(leftW, pane2Tabs, m.pane2Index())
+}
+
+// switchPane2Tab shows the tab `target` of pane 2 (wrapping around, so
+// index+1 and index-1 work). It is the only place that changes the view, for
+// keys and clicks alike. Entering the volumes view reads the list again
+// (volumes are never polled). It does not move the focus; when the pane has
+// it, the table that becomes visible takes the keyboard.
+func (m *model) switchPane2Tab(target int) tea.Cmd {
+	n := len(pane2Tabs)
+	volumes := (target%n+n)%n == 1
+	if volumes == m.volumesView {
+		return nil
+	}
+	m.volumesView = volumes
+	if m.focus == paneImages {
+		m.focusPane(paneImages)
+	}
+	if !volumes {
+		return nil
+	}
+	if m.deleting {
+		return nil // the deletion re-lists when it ends
+	}
+	m.volGen++
+	m.volLoading = true
+	m.refreshVolumeRows()
+	return listVolumesCmd(m.volGen, m.listVolumes)
+}
+
+// tabSpan is a tab label placed in a border line: columns [start, end) of the
+// line hold text, the (maybe truncated) label of tabs[idx].
+type tabSpan struct {
+	idx, start, end int
+	text            string
+}
+
+// borderTabSpans lays the labels out in the top border of a pane `width`
+// columns wide: corner, one border glyph, then the labels separated by one
+// glyph. When they do not fit, the longest labels are cut with an ellipsis;
+// when even one cell per label is too much, only the active label is kept
+// (cut if needed); with no room at all there are none. The same layout draws
+// the line (borderTabsLine) and maps clicks (tabAt).
+func borderTabSpans(width int, tabs []string, active int) []tabSpan {
+	inner := width - 2
+	n := len(tabs)
+	if n == 0 || inner < 2 {
+		return nil
+	}
+	if active < 0 || active >= n {
+		active = 0
+	}
+	widths := make([]int, n)
+	sum := 0
+	for i, t := range tabs {
+		widths[i] = ansi.StringWidth(t)
+		sum += widths[i]
+	}
+	keep := make([]int, 0, n)
+	avail := inner - 1 - (n - 1) // room for the labels
+	if avail >= n {
+		for i := range tabs {
+			keep = append(keep, i)
+		}
+		for sum > avail {
+			longest := 0
+			for i := range widths {
+				if widths[i] >= widths[longest] {
+					longest = i
+				}
+			}
+			widths[longest]--
+			sum--
+		}
+	} else {
+		keep = append(keep, active)
+		widths[active] = min(widths[active], inner-1)
+	}
+	spans := make([]tabSpan, 0, len(keep))
+	x := 2
+	for _, i := range keep {
+		text := tabs[i]
+		if ansi.StringWidth(text) > widths[i] {
+			text = ansi.Truncate(text, widths[i], "…")
+		}
+		w := ansi.StringWidth(text) // a wide rune can make the cut label narrower
+		spans = append(spans, tabSpan{idx: i, start: x, end: x + w, text: text})
+		x += w + 1
+	}
+	return spans
+}
+
+// tabAt returns the tab drawn at column x of the border line.
+func tabAt(spans []tabSpan, x int) (int, bool) {
+	for _, sp := range spans {
+		if x >= sp.start && x < sp.end {
+			return sp.idx, true
+		}
+	}
+	return 0, false
+}
+
+var (
+	borderTabActive   = lipgloss.NewStyle().Foreground(lipgloss.Color("229")).Background(lipgloss.Color("57")).Bold(true)
+	borderTabInactive = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+)
+
+// borderTabsLine is the top border of a pane `width` columns wide with the tab
+// labels drawn in it, lazygit style: ┏━Images━Volumes━━━━┓. It uses the glyphs
+// and color of paneStyle(focused); the active tab is highlighted and the
+// others dim. The result is always exactly `width` columns wide.
+func borderTabsLine(width int, tabs []string, active int, focused bool) string {
+	if width <= 0 {
+		return ""
+	}
+	b, color := lipgloss.NormalBorder(), lipgloss.Color("240")
+	if focused {
+		b, color = lipgloss.ThickBorder(), lipgloss.Color("39")
+	}
+	line := lipgloss.NewStyle().Foreground(color)
+	var sb strings.Builder
+	sb.WriteString(line.Render(b.TopLeft))
+	if width == 1 {
+		return sb.String()
+	}
+	cur := 1
+	for _, sp := range borderTabSpans(width, tabs, active) {
+		sb.WriteString(line.Render(strings.Repeat(b.Top, sp.start-cur)))
+		if sp.idx == active {
+			sb.WriteString(borderTabActive.Render(sp.text))
+		} else {
+			sb.WriteString(borderTabInactive.Render(sp.text))
+		}
+		cur = sp.end
+	}
+	sb.WriteString(line.Render(strings.Repeat(b.Top, width-1-cur) + b.TopRight))
+	return sb.String()
+}
+
+// loadVolumeInfo shows the selected volume in the details panel. Everything
+// comes from the list; the status from the live containers.
+func (m *model) loadVolumeInfo() {
+	m.source = paneVolumes
+	v, ok := m.selectedVolume()
+	if !ok {
+		m.infoBox = "No volume selected"
+		return
+	}
+	m.infoBox = volumeDetails(v, m.containers)
+}
+
+func volumeDetails(v volume.Volume, containers []container.Container) string {
+	status := "Unused"
+	if users := volumeUsage(containers, v.Name); len(users) > 0 {
+		parts := make([]string, len(users))
+		for i, c := range users {
+			parts[i] = fmt.Sprintf("%s (%s)", c.ID, c.State)
+		}
+		status = "In use by: " + strings.Join(parts, ", ")
+	}
+	created := v.Created
+	if t, err := time.Parse(time.RFC3339, v.Created); err == nil {
+		created = t.Local().Format("Mon, 02 Jan 2006 15:04:05 -07")
+	}
+	lines := []string{
+		"Name: " + v.Name,
+		"Status: " + status,
+		"Driver: " + v.Driver,
+		"Format: " + v.Format,
+		"Capacity: " + formatBytes(v.CapacityBytes) + " (provisioned, not used space)",
+		"Created: " + created,
+		"Mount source: " + v.Source,
+	}
+	if len(v.Labels) > 0 {
+		keys := make([]string, 0, len(v.Labels))
+		for k := range v.Labels {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		lines = append(lines, "Labels:")
+		for _, k := range keys {
+			lines = append(lines, fmt.Sprintf("  %s=%s", k, v.Labels[k]))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// volSkip is a volume that cannot be deleted because containers mount it.
+type volSkip struct {
+	name  string
+	users []string
+}
+
+func (s volSkip) String() string {
+	return fmt.Sprintf("%s is in use by %s", s.name, strings.Join(s.users, ", "))
+}
+
+// volConfirmState is a volume deletion waiting for the user's answer.
+type volConfirmState struct {
+	names   []string // exactly what will be deleted
+	skipped []volSkip
+}
+
+// volumeDeletePlan returns the volumes that `d` would delete (the marked ones,
+// or the one under the cursor when none is marked), the ones skipped because a
+// container mounts them and, when nothing can be deleted, the reason. It has no
+// side effects. A volume mounted by any container is never a target.
+func (m model) volumeDeletePlan() (names []string, skipped []volSkip, reason string) {
+	var targets []string
+	for _, v := range m.volumes {
+		if m.marked[v.Name] {
+			targets = append(targets, v.Name)
+		}
+	}
+	if len(targets) == 0 {
+		v, ok := m.selectedVolume()
+		if !ok {
+			return nil, nil, "No volume selected"
+		}
+		targets = []string{v.Name}
+	}
+	for _, n := range targets {
+		if users := volumeUsers(m.containers, n); len(users) > 0 {
+			skipped = append(skipped, volSkip{n, users})
+		} else {
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
+		reason = skipLines(skipped)
+	}
+	return names, skipped, reason
+}
+
+// askDeleteVolumes prepares the deletion of the volumes of volumeDeletePlan.
+func (m *model) askDeleteVolumes() {
+	names, skipped, why := m.volumeDeletePlan()
+	if why != "" {
+		m.volumeNotice(why)
+		return
+	}
+	m.volConfirm = &volConfirmState{names: names, skipped: skipped}
+}
+
+func skipLines(skipped []volSkip) string {
+	lines := make([]string, len(skipped))
+	for i, s := range skipped {
+		lines[i] = s.String()
+	}
+	return strings.Join(lines, "\n")
+}
+
+// runVolConfirm starts the confirmed deletion. Usage is checked again against
+// the current containers: one may have been created while the modal was open.
+func (m *model) runVolConfirm() tea.Cmd {
+	c := m.volConfirm
+	m.volConfirm = nil
+	skipped := append([]volSkip(nil), c.skipped...)
+	var names []string
+	for _, n := range c.names {
+		if users := volumeUsers(m.containers, n); len(users) > 0 {
+			skipped = append(skipped, volSkip{n, users})
+		} else {
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
+		m.volumeNotice("Nothing deleted:\n" + skipLines(skipped))
+		return nil
+	}
+	m.deleting = true
+	m.volGen++ // lists requested before this point are stale
+	m.volumeNotice("Deleting...")
+	return deleteVolumesCmd(m.deleteVolumes, m.listVolumes, names, skipped)
+}
+
+type volFailure struct {
+	name string
+	msg  string
+}
+
+// volumesDeletedMsg is the answer of deleteVolumesCmd. What was deleted is
+// decided by the list read afterwards, not by the CLI's answer: it exits 0
+// even when it refuses.
+type volumesDeletedMsg struct {
+	deleted    []string
+	failed     []volFailure
+	unverified []string // delete reported no error but the list could not be read
+	skipped    []volSkip
+	volumes    []volume.Volume
+	listErr    error
+}
+
+// classifyDeletion compares the requested names with the volumes that still
+// exist. errs holds the CLI's message per name.
+func classifyDeletion(requested []string, errs map[string]error, after []volume.Volume, listErr error) (deleted []string, failed []volFailure, unverified []string) {
+	present := map[string]bool{}
+	for _, v := range after {
+		present[v.Name] = true
+	}
+	for _, n := range requested {
+		err := errs[n]
+		switch {
+		case listErr != nil && err != nil:
+			failed = append(failed, volFailure{n, err.Error()})
+		case listErr != nil:
+			unverified = append(unverified, n)
+		case !present[n]:
+			deleted = append(deleted, n)
+		case err != nil:
+			failed = append(failed, volFailure{n, err.Error()})
+		default:
+			failed = append(failed, volFailure{n, "still exists after delete"})
+		}
+	}
+	return
+}
+
+// summary is the text shown in the details panel once the deletion ends.
+func (d volumesDeletedMsg) summary() string {
+	var lines []string
+	if n := len(d.deleted); n == 1 {
+		lines = append(lines, "Deleted 1 volume: "+d.deleted[0])
+	} else if n > 1 {
+		lines = append(lines, fmt.Sprintf("Deleted %d volumes: %s", n, strings.Join(d.deleted, ", ")))
+	}
+	for _, f := range d.failed {
+		lines = append(lines, fmt.Sprintf("Failed to delete %s: %s", f.name, f.msg))
+	}
+	if len(d.unverified) > 0 {
+		lines = append(lines, "Not verified: "+strings.Join(d.unverified, ", "))
+	}
+	for _, s := range d.skipped {
+		lines = append(lines, "Skipped: "+s.String())
+	}
+	if d.listErr != nil {
+		lines = append(lines, "Could not refresh volumes: "+d.listErr.Error())
+	}
+	return strings.Join(lines, "\n")
+}
+
+// deleteVolumesCmd deletes the names one by one (so each failure has its own
+// message) and then lists the volumes again, all off the UI goroutine.
+func deleteVolumesCmd(del func(names ...string) error, list func() ([]volume.Volume, error), names []string, skipped []volSkip) tea.Cmd {
+	return func() tea.Msg {
+		errs := map[string]error{}
+		for _, n := range names {
+			err := errors.New("deleting is not available")
+			if del != nil {
+				err = del(n)
+			}
+			if err != nil {
+				errs[n] = err
+			}
+		}
+		msg := volumesDeletedMsg{skipped: skipped}
+		if list == nil {
+			msg.listErr = errors.New("listing is not available")
+		} else {
+			msg.volumes, msg.listErr = list()
+		}
+		msg.deleted, msg.failed, msg.unverified = classifyDeletion(names, errs, msg.volumes, msg.listErr)
+		return msg
+	}
+}
+
+// volumeConfirmModal asks before volumes are deleted. The warning and the key
+// hint are always shown; the lists give way when the terminal is short.
+func volumeConfirmModal(width, height int, c volConfirmState) string {
+	title := "Delete volume?"
+	if len(c.names) > 1 {
+		title = fmt.Sprintf("Delete %d volumes?", len(c.names))
+	}
+	textW := max(1, width-12)
+	line := func(s string) string { return ansi.Truncate(s, textW, "…") }
+
+	avail := max(2, height-14) // rows left for the two lists
+	skippedShown := min(len(c.skipped), avail/3)
+	namesShown := min(len(c.names), max(1, avail-skippedShown))
+
+	var b strings.Builder
+	b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Render(line(title)) + "\n\n")
+	for _, n := range c.names[:namesShown] {
+		b.WriteString(line("• "+n) + "\n")
+	}
+	if more := len(c.names) - namesShown; more > 0 {
+		b.WriteString(line(fmt.Sprintf("… and %d more", more)) + "\n")
+	}
+	if len(c.skipped) > 0 {
+		b.WriteString("\n" + line(fmt.Sprintf("%d in use, skipped:", len(c.skipped))) + "\n")
+		for _, s := range c.skipped[:skippedShown] {
+			b.WriteString(line("• "+s.String()) + "\n")
+		}
+		if more := len(c.skipped) - skippedShown; more > 0 {
+			b.WriteString(line(fmt.Sprintf("… and %d more", more)) + "\n")
+		}
+	}
+	warn := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
+	b.WriteString("\n" + warn.Render(line("Deleting a volume permanently destroys its data.")) + "\n")
+	hint := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Bold(true)
+	b.WriteString("\n" + hint.Render(line("y confirm   n or esc cancel")))
+	return placeModal(width, height, b.String())
+}
+
+// --- keybindings menu ---
+
+// Sections of the keybindings menu. The focused panel's section comes first,
+// Global last.
+const (
+	secContainers = "Containers"
+	secImages     = "Images"
+	secVolumes    = "Volumes"
+	secDetails    = "Details"
+	secGlobal     = "Global"
+)
+
+// command is one entry of the keybindings menu, and the single source of what
+// the menu shows. Executing a command injects msg through Update, so there is
+// no second dispatch: the key handlers in update stay the only implementation.
+// A command with a zero msg is informational (mouse, wheel...): it is listed,
+// dimmed, and cannot be run.
+type command struct {
+	keys    string                       // as shown in the key column
+	msg     tea.KeyMsg                   // what to inject; zero for informational rows
+	desc    string                       // description
+	section string                       // sec* constant
+	when    func(m model) bool           // visible in this context (nil: always, in its section)
+	state   func(m model) (bool, string) // can it run now? (nil: always); the string says why not
+}
+
+// executable reports whether the command can be run from the menu.
+func (c command) executable() bool { return c.msg.Type != 0 }
+
+func runeMsg(s string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)} }
+
+var (
+	msgEnter    = tea.KeyMsg{Type: tea.KeyEnter}
+	msgSpace    = tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}
+	msgEsc      = tea.KeyMsg{Type: tea.KeyEsc}
+	msgLeft     = tea.KeyMsg{Type: tea.KeyLeft}
+	msgRight    = tea.KeyMsg{Type: tea.KeyRight}
+	msgTab      = tea.KeyMsg{Type: tea.KeyTab}
+	msgShiftTab = tea.KeyMsg{Type: tea.KeyShiftTab}
+)
+
+// state functions: pure, they never touch the model.
+
+func stateNeedContainer(m model) (bool, string) {
+	if _, ok := m.selectedContainer(); !ok {
+		return false, "No container selected"
+	}
+	return true, ""
+}
+
+func stateContainerAction(m model) (bool, string) {
+	c, ok := m.selectedContainer()
+	if !ok {
+		return false, "No container selected"
+	}
+	if _, busy := m.pending[c.ID]; busy && !m.settling[c.ID] {
+		return false, "Another action is running on " + c.ID
+	}
+	return true, ""
+}
+
+func stateCursorOnRow(m model) (bool, string) {
+	if cur := m.containersTable.Cursor(); cur < 0 || cur >= len(m.rows) {
+		return false, "Nothing selected"
+	}
+	return true, ""
+}
+
+func stateNeedImage(m model) (bool, string) {
+	if _, ok := m.selectedImage(); !ok {
+		return false, "No image selected"
+	}
+	return true, ""
+}
+
+func stateNeedVolume(m model) (bool, string) {
+	if _, ok := m.selectedVolume(); !ok {
+		return false, "No volume selected"
+	}
+	return true, ""
+}
+
+const reasonDeleting = "A deletion is already running"
+
+func stateDeleteImage(m model) (bool, string) {
+	if m.deleting {
+		return false, reasonDeleting
+	}
+	if _, why := m.imageDeleteBlock(); why != "" {
+		return false, why
+	}
+	return true, ""
+}
+
+func stateDeleteDangling(m model) (bool, string) {
+	if m.deleting {
+		return false, reasonDeleting
+	}
+	if _, _, why := m.danglingPlan(); why != "" {
+		return false, why
+	}
+	return true, ""
+}
+
+func stateDeleteVolumes(m model) (bool, string) {
+	if m.deleting {
+		return false, reasonDeleting
+	}
+	if _, _, why := m.volumeDeletePlan(); why != "" {
+		return false, why
+	}
+	return true, ""
+}
+
+func whenDetailsOfContainer(m model) bool { return m.source == paneContainers }
+func whenDetailsOfOther(m model) bool     { return m.source != paneContainers }
+func whenLogs(m model) bool               { return m.logsActive() }
+func whenSelection(m model) bool          { return m.logSel || m.logDrag }
+
+// commands is the registry the keybindings menu is built from. To add a
+// shortcut: handle the key in update AND add an entry here (with its when and
+// state). TestRegistryMatchesRealKeyDispatch fails when they drift apart.
+var commands = []command{
+	// Containers (focus on pane 1)
+	{keys: "enter", msg: msgEnter, desc: "Load details of the selection", section: secContainers, state: stateNeedContainer},
+	{keys: "space", msg: msgSpace, desc: "Collapse / expand project group", section: secContainers, state: stateCursorOnRow},
+	{keys: keyStart, msg: runeMsg(keyStart), desc: "Start container", section: secContainers, state: stateContainerAction},
+	{keys: keyStop, msg: runeMsg(keyStop), desc: "Stop container", section: secContainers, state: stateContainerAction},
+	{keys: keyRestart, msg: runeMsg(keyRestart), desc: "Restart container", section: secContainers, state: stateContainerAction},
+	{keys: "←", msg: msgLeft, desc: "Previous tab (Info / Logs / Stats)", section: secContainers},
+	{keys: "→", msg: msgRight, desc: "Next tab (Info / Logs / Stats)", section: secContainers},
+	{keys: "↑/↓", desc: "Move selection", section: secContainers},
+	{keys: "click", desc: "Click a row to open it", section: secContainers},
+
+	// Images (pane 2, images view)
+	{keys: "enter", msg: msgEnter, desc: "Load details of the selection", section: secImages, state: stateNeedImage},
+	{keys: keyDelete, msg: runeMsg(keyDelete), desc: "Delete selected dangling image", section: secImages, state: stateDeleteImage},
+	{keys: keyDeleteAll, msg: runeMsg(keyDeleteAll), desc: "Delete all dangling images", section: secImages, state: stateDeleteDangling},
+	{keys: "[", msg: runeMsg("["), desc: "Previous tab (Images / Volumes)", section: secImages},
+	{keys: "]", msg: runeMsg("]"), desc: "Next tab (Images / Volumes)", section: secImages},
+	{keys: "←/→", msg: msgRight, desc: "Switch tab (Images / Volumes)", section: secImages},
+	{keys: "click tab", desc: "Click a tab to switch", section: secImages},
+	{keys: "↑/↓", desc: "Move selection", section: secImages},
+	{keys: "click", desc: "Click a row to select it and load its details", section: secImages},
+
+	// Volumes (pane 2, volumes view)
+	{keys: "enter", msg: msgEnter, desc: "Load details of the selection", section: secVolumes, state: stateNeedVolume},
+	{keys: "space", msg: msgSpace, desc: "Mark / unmark volume", section: secVolumes, state: stateNeedVolume},
+	{keys: keyDelete, msg: runeMsg(keyDelete), desc: "Delete marked volumes (or the selected one)", section: secVolumes, state: stateDeleteVolumes},
+	{keys: "[", msg: runeMsg("["), desc: "Previous tab (Images / Volumes)", section: secVolumes},
+	{keys: "]", msg: runeMsg("]"), desc: "Next tab (Images / Volumes)", section: secVolumes},
+	{keys: "←/→", msg: msgLeft, desc: "Switch tab (Images / Volumes)", section: secVolumes},
+	{keys: "click tab", desc: "Click a tab to switch", section: secVolumes},
+	{keys: "↑/↓", desc: "Move selection", section: secVolumes},
+	{keys: "click", desc: "Click a row to select it and load its details", section: secVolumes},
+
+	// Details (pane 3)
+	{keys: "enter", msg: msgEnter, desc: "Reload the current tab", section: secDetails, when: whenDetailsOfContainer, state: stateNeedContainer},
+	{keys: "[", msg: runeMsg("["), desc: "Previous tab (Info / Logs / Stats)", section: secDetails, when: whenDetailsOfContainer},
+	{keys: "]", msg: runeMsg("]"), desc: "Next tab (Info / Logs / Stats)", section: secDetails, when: whenDetailsOfContainer},
+	{keys: "←", msg: msgLeft, desc: "Previous tab (Info / Logs / Stats)", section: secDetails, when: whenDetailsOfContainer},
+	{keys: "→", msg: msgRight, desc: "Next tab (Info / Logs / Stats)", section: secDetails, when: whenDetailsOfContainer},
+	{keys: "esc", msg: msgEsc, desc: "Clear the logs selection", section: secDetails, when: whenSelection},
+	{keys: "↑/↓", desc: "Scroll the logs (also the mouse wheel)", section: secDetails, when: whenLogs},
+	{keys: "drag", desc: "Select logs text and copy it", section: secDetails, when: whenLogs},
+	{keys: "—", desc: "Read-only: pick items in their panel", section: secDetails, when: whenDetailsOfOther},
+
+	// Global
+	{keys: "tab", msg: msgTab, desc: "Next panel", section: secGlobal},
+	{keys: "shift+tab", msg: msgShiftTab, desc: "Previous panel", section: secGlobal},
+	{keys: "click", desc: "Click a panel to focus it", section: secGlobal},
+	{keys: keyHelp, desc: "Show / hide this keybindings menu", section: secGlobal},
+	{keys: "q, ctrl+c", msg: runeMsg("q"), desc: "Quit", section: secGlobal},
+}
+
+// commandState says whether the command can run now and, when it cannot, why.
+// It is pure: it reads the model and never changes it.
+func (m model) commandState(c command) (enabled bool, reason string) {
+	if !c.executable() {
+		return false, ""
+	}
+	if c.state == nil {
+		return true, ""
+	}
+	return c.state(m)
+}
+
+// menuSection is the section of the focused panel.
+func (m model) menuSection() string {
+	switch m.focus {
+	case paneImages:
+		if m.volumesView {
+			return secVolumes
+		}
+		return secImages
+	case paneInfo:
+		return secDetails
+	}
+	return secContainers
+}
+
+// menuItem is one line of the menu list: a section header or a command.
+type menuItem struct {
+	header  bool
+	label   string // header text
+	cmd     command
+	enabled bool   // the command can run now
+	reason  string // why it cannot
+}
+
+// selectable rows are the ones the cursor can stop on: executable commands,
+// enabled or not. Headers and informational rows are skipped.
+func (it menuItem) selectable() bool { return !it.header && it.cmd.executable() }
+
+// buildMenuItems lists the commands of the focused section and then Global,
+// each under a header. A non-empty filter keeps the commands whose key,
+// description or section contain it (case-insensitive); sections left empty
+// disappear.
+func buildMenuItems(m model, filter string) []menuItem {
+	needle := strings.ToLower(filter)
+	var items []menuItem
+	for _, sec := range []string{m.menuSection(), secGlobal} {
+		var rows []menuItem
+		for _, c := range commands {
+			if c.section != sec || (c.when != nil && !c.when(m)) {
+				continue
+			}
+			if needle != "" && !strings.Contains(strings.ToLower(c.keys+" "+c.desc+" "+c.section), needle) {
+				continue
+			}
+			enabled, reason := m.commandState(c)
+			rows = append(rows, menuItem{cmd: c, enabled: enabled, reason: reason})
+		}
+		if len(rows) > 0 {
+			items = append(items, menuItem{header: true, label: sec})
+			items = append(items, rows...)
+		}
+	}
+	return items
+}
+
+// menuMove returns the index of the selectable row reached by moving delta
+// selectable rows from cur, clamped at both ends (no wrap). It returns -1 when
+// nothing is selectable.
+func menuMove(items []menuItem, cur, delta int) int {
+	var sel []int
+	pos := -1
+	for i, it := range items {
+		if it.selectable() {
+			if i <= cur {
+				pos = len(sel)
+			}
+			sel = append(sel, i)
+		}
+	}
+	if len(sel) == 0 {
+		return -1
+	}
+	pos = min(max(pos+delta, 0), len(sel)-1)
+	return sel[pos]
+}
+
+// menuClamp makes cur a valid selectable index: itself, else the next
+// selectable row, else the previous one, else -1.
+func menuClamp(items []menuItem, cur int) int {
+	if cur >= 0 && cur < len(items) && items[cur].selectable() {
+		return cur
+	}
+	for i := max(cur, 0); i < len(items); i++ {
+		if items[i].selectable() {
+			return i
+		}
+	}
+	return menuMove(items, len(items), 0)
+}
+
+// menuWindow returns the first visible row of a list of total rows shown h at
+// a time, scrolling the least that keeps cursor visible.
+func menuWindow(offset, cursor, total, h int) int {
+	if h <= 0 {
+		return max(offset, 0)
+	}
+	off := min(max(offset, 0), max(total-h, 0))
+	if cursor >= 0 {
+		if cursor < off {
+			off = cursor
+		} else if cursor >= off+h {
+			off = cursor - h + 1
+		}
+	}
+	return min(max(off, 0), max(total-h, 0))
+}
+
+// menuScroll is menuWindow plus: when the cursor is on the first command of a
+// section and there is room, its header stays visible too.
+func menuScroll(items []menuItem, offset, cursor, h int) int {
+	off := menuWindow(offset, cursor, len(items), h)
+	if h >= 2 && cursor > 0 && cursor-1 < len(items) && items[cursor-1].header && off > cursor-1 {
+		off = cursor - 1
+	}
+	return off
+}
+
+// menuState is the open menu. It is replaced, never mutated in place, because
+// model is copied by value.
+type menuState struct {
+	filter    string
+	filtering bool   // the keys are being typed into the filter
+	cursor    int    // index into the item list
+	offset    int    // first visible item
+	note      string // why the last executed command could not run
+}
+
+const (
+	menuKeyW  = 11 // width of the key column
+	menuWantW = 60 // content width on a wide terminal
+)
+
+// menuGeo is where the modal is drawn. The same numbers drive View and the
+// mouse, so a click lands on the row that was drawn.
+type menuGeo struct {
+	x, y       int // top-left cell of the box
+	boxW, boxH int
+	cw         int // content width
+	chrome     int // 4: title+blank above, note and footer below; 1: footer only; 0: none
+	rows       int // list rows shown
+	listY      int // screen line of the first list row
+}
+
+func menuLayout(w, h, n int) menuGeo {
+	g := menuGeo{cw: min(menuWantW, max(w-8, 1))}
+	avail := max(h-4, 1) // the box adds a border and a padding line on each side
+	switch {
+	case avail >= 6:
+		g.chrome = 4
+	case avail >= 2:
+		g.chrome = 1
+	}
+	g.rows = min(max(avail-g.chrome, 1), max(n, 1))
+	g.boxW, g.boxH = g.cw+8, g.chrome+g.rows+4
+	g.x, g.y = max((w-g.boxW)/2, 0), max((h-g.boxH)/2, 0)
+	g.listY = g.y + 2
+	if g.chrome == 4 {
+		g.listY += 2
+	}
+	return g
+}
+
+// menuView resolves everything the drawing and the mouse need from the state.
+func (m model) menuView3() (items []menuItem, cur, off int, g menuGeo) {
+	items = buildMenuItems(m, m.menu.filter)
+	g = menuLayout(m.width, m.height, len(items))
+	cur = menuClamp(items, m.menu.cursor)
+	off = menuScroll(items, m.menu.offset, cur, g.rows)
+	return
+}
+
+// menuSync recomputes the list and keeps cursor and scroll valid.
+func (m *model) menuSync() {
+	st := *m.menu
+	items := buildMenuItems(*m, st.filter)
+	g := menuLayout(m.width, m.height, len(items))
+	st.cursor = menuClamp(items, st.cursor)
+	st.offset = menuScroll(items, st.offset, st.cursor, g.rows)
+	m.menu = &st
+}
+
+// menuSelected returns the row under the cursor.
+func (m model) menuSelected() (menuItem, bool) {
+	if m.menu == nil {
+		return menuItem{}, false
+	}
+	items, cur, _, _ := m.menuView3()
+	if cur < 0 {
+		return menuItem{}, false
+	}
+	return items[cur], true
+}
+
+// menuKey handles the keyboard while the menu is open.
+func (m model) menuKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	k := msg.String()
+	if k == "ctrl+c" {
+		m.stopLogs()
+		return m, tea.Quit
+	}
+	st := *m.menu
+	st.note = ""
+	m.menu = &st
+	items, cur, _, g := m.menuView3()
+	page := max(g.rows-1, 1)
+	first := func() { st.cursor, st.offset = -1, 0 } // after the list changed
+
+	switch k {
+	case "up":
+		st.cursor = menuMove(items, cur, -1)
+	case "down":
+		st.cursor = menuMove(items, cur, 1)
+	case "pgup":
+		st.cursor = menuMove(items, cur, -page)
+	case "pgdown":
+		st.cursor = menuMove(items, cur, page)
+	case "home":
+		st.cursor = menuMove(items, cur, -len(items)-1)
+	case "end":
+		st.cursor = menuMove(items, cur, len(items)+1)
+	case "enter":
+		if st.filtering {
+			st.filtering = false
+			break
+		}
+		return m.menuActivate(items, cur)
+	case "esc":
+		switch {
+		case st.filtering || st.filter != "":
+			st.filter, st.filtering = "", false
+			first()
+		default:
+			m.menu = nil
+			return m, nil
+		}
+	default:
+		if st.filtering {
+			switch {
+			case k == "backspace":
+				if r := []rune(st.filter); len(r) > 0 {
+					st.filter = string(r[:len(r)-1])
+					first()
+				}
+			case (msg.Type == tea.KeyRunes && !msg.Alt) || msg.Type == tea.KeySpace:
+				st.filter += string(msg.Runes)
+				first()
+			}
+			break
+		}
+		switch k {
+		case "q", keyHelp:
+			m.menu = nil
+			return m, nil
+		case "k":
+			st.cursor = menuMove(items, cur, -1)
+		case "j":
+			st.cursor = menuMove(items, cur, 1)
+		case "g":
+			st.cursor = menuMove(items, cur, -len(items)-1)
+		case "G":
+			st.cursor = menuMove(items, cur, len(items)+1)
+		case "/":
+			st.filtering = true
+		}
+	}
+	m.menu = &st
+	m.menuSync()
+	return m, nil
+}
+
+// menuActivate runs the command at items[idx]: it closes the menu and injects
+// the command's key through Update, exactly as if the user had pressed it. A
+// disabled command keeps the menu open and shows why.
+func (m model) menuActivate(items []menuItem, idx int) (tea.Model, tea.Cmd) {
+	if idx < 0 || idx >= len(items) || !items[idx].selectable() {
+		return m, nil
+	}
+	it := items[idx]
+	if !it.enabled {
+		st := *m.menu
+		st.cursor, st.note = idx, it.reason
+		if st.note == "" {
+			st.note = "Not available now"
+		}
+		m.menu = &st
+		m.menuSync()
+		return m, nil
+	}
+	m.menu = nil
+	return m.Update(it.cmd.msg)
+}
+
+// menuMouse handles the mouse while the menu is open: nothing reaches the
+// panels underneath.
+func (m model) menuMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if msg.Action != tea.MouseActionPress {
+		return m, nil
+	}
+	items, cur, off, g := m.menuView3()
+	step := 0
+	switch msg.Button {
+	case tea.MouseButtonWheelUp:
+		step = -1
+	case tea.MouseButtonWheelDown:
+		step = 1
+	case tea.MouseButtonLeft:
+		inside := msg.X >= g.x && msg.X < g.x+g.boxW && msg.Y >= g.y && msg.Y < g.y+g.boxH
+		if !inside {
+			m.menu = nil
+			return m, nil
+		}
+		row := msg.Y - g.listY
+		if row < 0 || row >= g.rows || off+row >= len(items) {
+			return m, nil
+		}
+		st := *m.menu
+		st.note = ""
+		m.menu = &st
+		return m.menuActivate(items, off+row)
+	default:
+		return m, nil
+	}
+	st := *m.menu
+	st.note, st.cursor = "", menuMove(items, cur, step)
+	m.menu = &st
+	m.menuSync()
+	return m, nil
+}
+
+// menuRow renders one list row padded to width cw.
+func menuRow(it menuItem, selected bool, cw int) string {
+	if it.header {
+		return lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true).Render(menuPad(it.label, cw))
+	}
+	key := menuPad(it.cmd.keys, menuKeyW)
+	desc := it.cmd.desc
+	if !it.cmd.executable() {
+		desc = "· " + desc // informational: listed, never run
+	}
+	dim := lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+	switch {
+	case selected && it.enabled:
+		return lipgloss.NewStyle().Foreground(lipgloss.Color("229")).Background(lipgloss.Color("57")).Bold(true).Render(menuPad(key+" "+desc, cw))
+	case selected:
+		return lipgloss.NewStyle().Foreground(lipgloss.Color("245")).Background(lipgloss.Color("57")).Render(menuPad(key+" "+desc, cw))
+	case !it.enabled:
+		return dim.Render(menuPad(key+" "+desc, cw))
+	}
+	keyStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("114")).Bold(true)
+	rest := menuPad(" "+desc, cw-menuKeyW)
+	return keyStyle.Render(key) + rest
+}
+
+// menuPad truncates s to width and pads it with spaces up to it.
+func menuPad(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	s = ansi.Truncate(s, width, "…")
+	return s + strings.Repeat(" ", max(width-ansi.StringWidth(s), 0))
+}
+
+// menuView draws the keybindings modal.
+func (m model) menuView() string {
+	st := m.menu
+	items, cur, off, g := m.menuView3()
+	dim := lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+
+	total, pos := 0, 0
+	for i, it := range items {
+		if it.selectable() {
+			total++
+			if i <= cur {
+				pos = total
+			}
+		}
+	}
+	count := fmt.Sprintf("%d of %d", pos, total)
+	hints := "enter: execute  /: filter  esc: close"
+	if st.filtering {
+		hints = "enter: apply  esc: clear"
+	}
+	left := g.cw - ansi.StringWidth(count) - 1
+	footer := menuPad(count, g.cw)
+	if left > 0 {
+		footer = menuPad(hints, left) + " " + count
+	}
+	footer = dim.Render(footer)
+
+	// the line above the footer: why a command did not run, or the filter
+	status := ""
+	switch {
+	case st.note != "":
+		status = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(menuPad(st.note, g.cw))
+	case st.filtering:
+		status = lipgloss.NewStyle().Foreground(lipgloss.Color("229")).Render(menuPad("Filter: "+st.filter+"█", g.cw))
+	case st.filter != "":
+		status = dim.Render(menuPad("Filter: "+st.filter+" (esc to clear)", g.cw))
+	}
+
+	var lines []string
+	if g.chrome == 4 {
+		title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Render(menuPad("Keybindings: "+m.menuSection(), g.cw))
+		lines = append(lines, title, menuPad("", g.cw))
+	}
+	if len(items) == 0 {
+		lines = append(lines, dim.Render(menuPad("No matching commands", g.cw)))
+	}
+	for i := off; i < len(items) && i < off+g.rows; i++ {
+		lines = append(lines, menuRow(items[i], i == cur, g.cw))
+	}
+	switch g.chrome {
+	case 4:
+		if status == "" {
+			status = menuPad("", g.cw)
+		}
+		lines = append(lines, status, footer)
+	case 1:
+		if status != "" {
+			footer = status
+		}
+		lines = append(lines, footer)
+	}
+	return placeModal(m.width, m.height, strings.Join(lines, "\n"))
 }

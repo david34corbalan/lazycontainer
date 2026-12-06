@@ -7,6 +7,9 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	container "lazycontainer/pkg/container"
 	image "lazycontainer/pkg/image"
+	volume "lazycontainer/pkg/volume"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +19,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 )
 
 func TestLoadImageInfoWithoutSelectedImage(t *testing.T) {
@@ -64,42 +68,6 @@ func TestLogsStartAtBottom(t *testing.T) {
 	m.resize(100, 30)
 	if !m.logsViewport.AtBottom() {
 		t.Fatal("resize should keep viewport at bottom")
-	}
-}
-
-func TestHelpModalListsEveryShortcut(t *testing.T) {
-	out := helpModal(100, 40)
-	for _, s := range shortcuts {
-		if !strings.Contains(out, s.desc) || !strings.Contains(out, s.keys) {
-			t.Errorf("help missing %q / %q", s.keys, s.desc)
-		}
-	}
-	if lipgloss.Height(out) != 40 || lipgloss.Width(out) != 100 {
-		t.Errorf("modal size = %dx%d", lipgloss.Width(out), lipgloss.Height(out))
-	}
-}
-
-func TestHelpToggleAndActionKeys(t *testing.T) {
-	m := model{
-		containersTable: table.New(table.WithColumns([]table.Column{{Title: "C", Width: 5}}), table.WithFocused(true)),
-		width:           100, height: 40,
-	}
-	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("?")})
-	m = next.(model)
-	if !m.showHelp {
-		t.Fatal("? should open help")
-	}
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	m = next.(model)
-	if m.showHelp {
-		t.Fatal("esc should close help")
-	}
-	// no containers: action keys must not run commands
-	for _, k := range []string{keyStart, keyStop, keyRestart} {
-		next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)})
-		if cmd != nil || next.(model).infoBox != "No container selected" {
-			t.Errorf("%s with empty list: cmd=%v info=%q", k, cmd != nil, next.(model).infoBox)
-		}
 	}
 }
 
@@ -1860,21 +1828,6 @@ func TestCollapsedViewKeepsTerminalSizeAndShowsMessage(t *testing.T) {
 	}
 }
 
-func TestCollapseShortcutIsListed(t *testing.T) {
-	found := false
-	for _, s := range shortcuts {
-		if s.keys == "space" && s.desc == "Collapse / expand project group" && s.group == "Container" {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("shortcut for space missing")
-	}
-	if out := helpModal(100, 40); !strings.Contains(out, "Collapse / expand project group") {
-		t.Error("help modal does not list the collapse shortcut")
-	}
-}
-
 func TestGroupCursorTargets(t *testing.T) {
 	rows := []listRow{
 		{header: true, group: "g1"}, {idx: 0, group: "g1"}, {idx: 1, group: "g1"},
@@ -2247,7 +2200,7 @@ func TestImageInfoInspectsFullReference(t *testing.T) {
 func TestDanglingImagesAreMarkedInPane(t *testing.T) {
 	f := &fakeImages{all: sampleImages()}
 	m := imagesModel(f)
-	if got := m.imageTable.Columns()[0].Title; got != "Images · 2 dangling" {
+	if got := m.imageTable.Columns()[0].Title; got != "Name · 2 dangling" {
 		t.Errorf("title = %q", got)
 	}
 	rows := m.imageTable.Rows()
@@ -2260,7 +2213,7 @@ func TestDanglingImagesAreMarkedInPane(t *testing.T) {
 	}
 
 	m.setImages(sampleImages()[:1])
-	if got := m.imageTable.Columns()[0].Title; got != "Images" {
+	if got := m.imageTable.Columns()[0].Title; got != "Name" {
 		t.Errorf("title without dangling = %q", got)
 	}
 	if strings.Contains(ansi.Strip(m.View()), "dangling") {
@@ -2381,7 +2334,7 @@ func TestDeleteConfirmRunsExactReferenceAndRefreshes(t *testing.T) {
 	if selectedRef(m) != sampleImages()[2].Reference {
 		t.Errorf("selection = %q", selectedRef(m))
 	}
-	if m.imageTable.Columns()[0].Title != "Images · 1 dangling" {
+	if m.imageTable.Columns()[0].Title != "Name · 1 dangling" {
 		t.Errorf("title = %q", m.imageTable.Columns()[0].Title)
 	}
 }
@@ -2449,8 +2402,8 @@ func TestConfirmCancelAndIgnoredKeys(t *testing.T) {
 		cursor := m.imageTable.Cursor()
 		next, cmd := m.Update(k)
 		got := next.(model)
-		if got.confirm == nil || cmd != nil || got.deleting || got.focus != paneImages || got.imageTable.Cursor() != cursor || got.showHelp {
-			t.Errorf("%s: not ignored (confirm=%v cmd=%v focus=%d cursor=%d help=%v)", name, got.confirm != nil, cmd != nil, got.focus, got.imageTable.Cursor(), got.showHelp)
+		if got.confirm == nil || cmd != nil || got.deleting || got.focus != paneImages || got.imageTable.Cursor() != cursor || got.menu != nil {
+			t.Errorf("%s: not ignored (confirm=%v cmd=%v focus=%d cursor=%d help=%v)", name, got.confirm != nil, cmd != nil, got.focus, got.imageTable.Cursor(), got.menu != nil)
 		}
 	}
 	if len(f.deletedRefs()) != 0 {
@@ -2478,16 +2431,6 @@ func TestConfirmModalBlocksMouse(t *testing.T) {
 		if got.confirm == nil || cmd != nil || got.focus != paneImages || got.source != m.source || got.imageTable.Cursor() != m.imageTable.Cursor() {
 			t.Errorf("mouse %+v not ignored", c)
 		}
-	}
-}
-
-func TestHelpModalBlocksClicks(t *testing.T) {
-	m := uiModel(5)
-	m.showHelp = true
-	next, cmd := m.Update(click(5, yOf(t, uiModel(5), "svc03")))
-	got := next.(model)
-	if cmd != nil || got.focus != paneContainers || got.source != paneContainers || got.infoBox != "" {
-		t.Errorf("help must ignore clicks: focus=%d info=%q", got.focus, got.infoBox)
 	}
 }
 
@@ -2597,11 +2540,2555 @@ func TestStartStopRestartStillIgnoreImagesPane(t *testing.T) {
 	}
 }
 
-func TestHelpListsDeleteAndClickShortcuts(t *testing.T) {
-	out := ansi.Strip(helpModal(120, 50))
-	for _, want := range []string{"Delete selected dangling image", "Delete all dangling images", "Images", "click a row"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("help lacks %q", want)
+// --- volumes ---
+
+// fakeVolumes replaces the volume CLI: nothing here ever runs the real one.
+type fakeVolumes struct {
+	mu        sync.Mutex
+	all       []volume.Volume
+	deleteLog [][]string // every call of delete, with its exact names
+	failMsg   map[string]string
+	silent    map[string]bool // delete "succeeds" but does nothing (the CLI refusing with exit 0)
+	listCalls int
+	listErr   error
+	block     chan struct{} // when set, delete waits for it
+}
+
+func (f *fakeVolumes) list() ([]volume.Volume, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listCalls++
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return append([]volume.Volume(nil), f.all...), nil
+}
+
+func (f *fakeVolumes) del(names ...string) error {
+	if f.block != nil {
+		<-f.block
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleteLog = append(f.deleteLog, append([]string(nil), names...))
+	var firstErr error
+	for _, n := range names {
+		if msg, ok := f.failMsg[n]; ok {
+			if firstErr == nil {
+				firstErr = errors.New(msg)
+			}
+			continue
 		}
+		if f.silent[n] {
+			continue
+		}
+		var rest []volume.Volume
+		for _, v := range f.all {
+			if v.Name != n {
+				rest = append(rest, v)
+			}
+		}
+		f.all = rest
+	}
+	return firstErr
+}
+
+func (f *fakeVolumes) calls() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][]string(nil), f.deleteLog...)
+}
+
+func (f *fakeVolumes) names() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, v := range f.all {
+		out = append(out, v.Name)
+	}
+	return out
+}
+
+func sampleVolumes() []volume.Volume {
+	mk := func(name string) volume.Volume {
+		return volume.Volume{Name: name, Driver: "local", Format: "ext4", CapacityBytes: 549755813888,
+			Created: "2026-12-05T21:14:04Z", Source: "/vols/" + name + "/volume.img"}
+	}
+	return []volume.Volume{mk("pgdata"), mk("cache"), mk("scratch"), mk("logs")}
+}
+
+// volContainers: pgdata is used by a running container, cache by a stopped one.
+func volContainers() []container.Container {
+	return []container.Container{
+		{ID: "db", Name: "db", State: "running", Image: "pg", Volumes: []string{"pgdata"}},
+		{ID: "old", Name: "old", State: "stopped", Image: "x", Volumes: []string{"cache", "other"}},
+		{ID: "web", Name: "web", State: "running", Image: "w"},
+	}
+}
+
+// volumesModel is a model with the volumes view open and loaded.
+func volumesModel(f *fakeVolumes) model {
+	m := newTestModel()
+	cols := []table.Column{{Title: "Volumes", Width: 10}, {Title: "", Width: 25}}
+	m.volumeTable = table.New(table.WithColumns(cols))
+	m.resize(120, 40)
+	m.getContainer = fakeContainerDetails
+	m.listVolumes = f.list
+	m.deleteVolumes = f.del
+	m.setContainers(volContainers())
+	m.setImages(nil) // gives the images table its real title
+	m.focusPane(paneImages)
+	next, cmd := m.Update(key("]"))
+	m = feedVol(next.(model), cmd)
+	return m
+}
+
+// feedVol runs a command and hands the volume messages back to the model.
+func feedVol(m model, cmd tea.Cmd) model {
+	for _, msg := range runCmd(cmd, time.Second) {
+		switch msg.(type) {
+		case volumesListMsg, volumesDeletedMsg:
+			next, _ := m.Update(msg)
+			m = next.(model)
+		}
+	}
+	return m
+}
+
+func volRows(m model) []string {
+	var out []string
+	for _, r := range m.volumeTable.Rows() {
+		out = append(out, r[0]+"|"+r[1])
+	}
+	return out
+}
+
+func volCursorName(m model) string {
+	if v, ok := m.selectedVolume(); ok {
+		return v.Name
+	}
+	return ""
+}
+
+func selectVolume(m model, name string) model {
+	for i, v := range m.volumes {
+		if v.Name == name {
+			m.volumeTable.SetCursor(i)
+		}
+	}
+	return m
+}
+
+func press(t *testing.T, m model, msg tea.Msg) (model, tea.Cmd) {
+	t.Helper()
+	next, cmd := m.Update(msg)
+	return next.(model), cmd
+}
+
+func TestVolumeUsersIsPureSortedAndAnyState(t *testing.T) {
+	cs := []container.Container{
+		{ID: "z", State: "running", Volumes: []string{"v"}},
+		{ID: "a", State: "stopped", Volumes: []string{"x", "v"}},
+		{ID: "m", State: "running", Volumes: []string{"w"}},
+	}
+	if got := strings.Join(volumeUsers(cs, "v"), ","); got != "a,z" {
+		t.Errorf("users of v = %q, want a,z", got)
+	}
+	if got := volumeUsers(cs, "nobody"); len(got) != 0 {
+		t.Errorf("users of nobody = %v", got)
+	}
+	if got := volumeUsers(nil, "v"); len(got) != 0 {
+		t.Errorf("no containers: %v", got)
+	}
+}
+
+func TestTabKeysSwitchPane2OnlyWithFocusOnIt(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	for _, p := range []pane{paneContainers} {
+		for _, k := range []string{"[", "]"} {
+			m := newTestModel()
+			m.listVolumes = f.list
+			m.focusPane(p)
+			next, cmd := m.Update(key(k))
+			got := next.(model)
+			if got.volumesView || cmd != nil || got.focus != p || got.containerTab != m.containerTab {
+				t.Errorf("%s with focus %d: volumesView=%v cmd=%v tab=%s", k, p, got.volumesView, cmd != nil, got.containerTab)
+			}
+		}
+	}
+	// left/right with focus on pane 1 still cycle the container tabs, never pane 2
+	m := runningModel()
+	m.listVolumes = f.list
+	m.getContainer = fakeContainerDetails
+	for _, tc := range []struct {
+		k    tea.KeyType
+		want string
+	}{{tea.KeyRight, containerLogsTab}, {tea.KeyLeft, containerInfoTab}} {
+		next, _ := m.Update(tea.KeyMsg{Type: tc.k})
+		m = next.(model)
+		if m.containerTab != tc.want || m.volumesView || m.focus != paneContainers {
+			t.Errorf("key %v: tab=%s volumes=%v focus=%d", tc.k, m.containerTab, m.volumesView, m.focus)
+		}
+	}
+	if f.listCalls != 0 {
+		t.Error("tab keys outside pane 2 must not list volumes")
+	}
+}
+
+func TestPane2TabKeysToggleBothDirectionsAndRememberView(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		msg  tea.Msg
+	}{
+		{"]", key("]")}, {"[", key("[")}, {"right", tea.KeyMsg{Type: tea.KeyRight}}, {"left", tea.KeyMsg{Type: tea.KeyLeft}},
+	} {
+		f := &fakeVolumes{all: sampleVolumes()}
+		m := volumesModel(f)
+		if !m.volumesView || m.focus != paneImages || f.listCalls != 1 {
+			t.Fatalf("%s: setup volumes=%v focus=%d calls=%d", tc.name, m.volumesView, m.focus, f.listCalls)
+		}
+		m = selectVolume(m, "scratch")
+		m, _ = press(t, m, spaceKey()) // a mark must survive the switches
+		m, cmd := press(t, m, tc.msg)
+		if m.volumesView || cmd != nil || m.focus != paneImages || !m.imageTable.Focused() || m.volumeTable.Focused() {
+			t.Errorf("%s to images: volumes=%v cmd=%v focus=%d", tc.name, m.volumesView, cmd != nil, m.focus)
+		}
+		// remembered while focus moves around
+		m.focusPane(paneContainers)
+		m.focusPane(paneImages)
+		if m.volumesView {
+			t.Errorf("%s: view not remembered", tc.name)
+		}
+		m, cmd = press(t, m, tc.msg)
+		if !m.volumesView || cmd == nil || m.focus != paneImages || !m.volumeTable.Focused() || m.imageTable.Focused() {
+			t.Errorf("%s back to volumes: volumes=%v cmd=%v focus=%d", tc.name, m.volumesView, cmd != nil, m.focus)
+		}
+		if f.listCalls != 1 {
+			t.Errorf("%s: listing must be a command, not run in Update (calls=%d)", tc.name, f.listCalls)
+		}
+		m = feedVol(m, cmd)
+		if f.listCalls != 2 || !m.marked["scratch"] || len(m.marked) != 1 {
+			t.Errorf("%s: calls=%d marks=%v", tc.name, f.listCalls, m.marked)
+		}
+	}
+}
+
+func TestVNoLongerSwitchesAnything(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := imagesModel(&fakeImages{all: sampleImages()})
+	m.listVolumes = f.list
+	before := ansi.Strip(m.View())
+	next, cmd := m.Update(key("v"))
+	got := next.(model)
+	if got.volumesView || cmd != nil || f.listCalls != 0 || got.focus != paneImages || ansi.Strip(got.View()) != before {
+		t.Errorf("v on images: volumes=%v cmd=%v calls=%d", got.volumesView, cmd != nil, f.listCalls)
+	}
+	vm := volumesModel(f)
+	calls := f.listCalls
+	next, cmd = vm.Update(key("v"))
+	got = next.(model)
+	if !got.volumesView || cmd != nil || f.listCalls != calls {
+		t.Errorf("v on volumes: volumes=%v cmd=%v", got.volumesView, cmd != nil)
+	}
+	for _, c := range commands {
+		if c.keys == "v" {
+			t.Errorf("registry still lists v: %+v", c)
+		}
+	}
+}
+
+func TestPane2Tabs(t *testing.T) {
+	// [ ] in pane 3 showing a container cycle the tabs like left/right
+	m := runningModel()
+	m.getContainer = fakeContainerDetails
+	m.focusPane(paneInfo)
+	seq := []struct {
+		k    string
+		want string
+	}{{"]", containerLogsTab}, {"]", containerStatsTab}, {"]", containerInfoTab}, {"[", containerStatsTab}, {"[", containerLogsTab}}
+	for _, st := range seq {
+		next, cmd := m.Update(key(st.k))
+		m = next.(model)
+		if m.containerTab != st.want || m.focus != paneInfo || m.volumesView {
+			t.Fatalf("%s: tab=%s", st.k, m.containerTab)
+		}
+		_ = cmd
+	}
+	m.stopLogs()
+	// showing an image or a volume: nothing
+	for _, name := range []string{"details-image", "details-vol"} {
+		d := menuModels(t)[name]
+		for _, k := range []string{"[", "]"} {
+			next, cmd := d.Update(key(k))
+			got := next.(model)
+			if cmd != nil || got.containerTab != d.containerTab || got.volumesView != d.volumesView || got.infoBox != d.infoBox || got.source != d.source || got.focus != paneInfo {
+				t.Errorf("%s %s must do nothing", name, k)
+			}
+		}
+	}
+}
+func TestSwitchToVolumesShowsLoadingThenRowsAndRefreshesEachTime(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := newTestModel()
+	cols := []table.Column{{Title: "Volumes", Width: 10}, {Title: "", Width: 25}}
+	m.volumeTable = table.New(table.WithColumns(cols))
+	m.resize(120, 40)
+	m.listVolumes = f.list
+	m.setContainers(volContainers())
+	m.focusPane(paneImages)
+
+	next, cmd := m.Update(key("]"))
+	m = next.(model)
+	if cmd == nil || f.listCalls != 0 {
+		t.Fatalf("listing must be a command, not run in Update: cmd=%v calls=%d", cmd != nil, f.listCalls)
+	}
+	if rows := volRows(m); len(rows) != 1 || !strings.Contains(rows[0], "Loading volumes...") {
+		t.Errorf("loading rows = %v", rows)
+	}
+	m = feedVol(m, cmd)
+	if len(m.volumes) != 4 || f.listCalls != 1 || len(m.volumeTable.Rows()) != 4 {
+		t.Errorf("volumes=%d calls=%d rows=%d", len(m.volumes), f.listCalls, len(m.volumeTable.Rows()))
+	}
+	// leave and come back: refresh again, new volumes show up
+	m, _ = press(t, m, key("["))
+	f.all = append(f.all, volume.Volume{Name: "fresh"})
+	m, cmd = press(t, m, key("]"))
+	m = feedVol(m, cmd)
+	if f.listCalls != 2 || len(m.volumes) != 5 {
+		t.Errorf("calls=%d volumes=%d", f.listCalls, len(m.volumes))
+	}
+}
+
+func TestListVolumesErrorShownInInfoBox(t *testing.T) {
+	f := &fakeVolumes{listErr: errors.New("boom")}
+	m := volumesModel(f)
+	if !strings.Contains(m.infoBox, "boom") || m.source != paneVolumes {
+		t.Errorf("info=%q source=%d", m.infoBox, m.source)
+	}
+	if len(m.volumes) != 0 || !strings.Contains(volRows(m)[0], "Could not list volumes") {
+		t.Errorf("rows = %v", volRows(m))
+	}
+}
+
+func TestEmptyVolumeListShowsMessageAndKeysAreSafe(t *testing.T) {
+	f := &fakeVolumes{}
+	m := volumesModel(f)
+	if rows := volRows(m); len(rows) != 1 || !strings.Contains(rows[0], "No volumes") {
+		t.Errorf("rows = %v", rows)
+	}
+	for _, k := range []tea.Msg{key("d"), spaceKey(), tea.KeyMsg{Type: tea.KeyEnter}, click(5, yOf(t, m, "No volumes"))} {
+		next, cmd := m.Update(k)
+		if got := next.(model); got.volConfirm != nil || cmd != nil || len(got.marked) != 0 || len(f.calls()) != 0 {
+			t.Errorf("%v: confirm=%v cmd=%v marked=%v", k, got.volConfirm != nil, cmd != nil, got.marked)
+		}
+	}
+}
+
+func TestVolumeRowsShowInUseFromLiveContainers(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	want := []string{"  pgdata|● in use", "  cache|● in use", "  scratch|○ unused", "  logs|○ unused"}
+	if got := volRows(m); strings.Join(got, ";") != strings.Join(want, ";") {
+		t.Errorf("rows = %v", got)
+	}
+	if title := m.volumeTable.Columns()[0].Title; title != "Name · 2 unused" {
+		t.Errorf("title = %q", title)
+	}
+	// a container started using scratch, the cursor must stay where it is
+	m = selectVolume(m, "scratch")
+	cs := append(volContainers(), container.Container{ID: "n", State: "running", Volumes: []string{"scratch"}})
+	m.setContainers(cs)
+	if got := volRows(m)[2]; got != "  scratch|● in use" {
+		t.Errorf("scratch row = %q", got)
+	}
+	if volCursorName(m) != "scratch" || m.volumeTable.Columns()[0].Title != "Name · 1 unused" {
+		t.Errorf("cursor=%q title=%q", volCursorName(m), m.volumeTable.Columns()[0].Title)
+	}
+	// every container gone: all unused
+	m.setContainers(nil)
+	if m.volumeTable.Columns()[0].Title != "Name · 4 unused" || volCursorName(m) != "scratch" {
+		t.Errorf("title=%q cursor=%q", m.volumeTable.Columns()[0].Title, volCursorName(m))
+	}
+}
+
+func TestVolumesTitleHasNoCountWhenAllInUse(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()[:2]}
+	m := volumesModel(f)
+	if title := m.volumeTable.Columns()[0].Title; title != "Name" {
+		t.Errorf("title = %q", title)
+	}
+}
+
+func TestVolumesViewFillsTerminalAtSeveralSizes(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	long := volume.Volume{Name: strings.Repeat("very-long-volume-name-", 5)}
+	m.setVolumes(append(append([]volume.Volume(nil), m.volumes...), long))
+	m.marked = map[string]bool{"pgdata": true}
+	m.refreshVolumeRows()
+	for _, size := range [][2]int{{120, 40}, {80, 24}, {200, 60}, {40, 14}} {
+		m.resize(size[0], size[1])
+		out := m.View()
+		if h, w := lipgloss.Height(out), lipgloss.Width(out); h != size[1] || w != size[0] {
+			t.Errorf("%v: got %dx%d", size, w, h)
+		}
+	}
+	m.resize(120, 40)
+	if v := ansi.Strip(m.View()); !strings.Contains(v, "○ unused") || !strings.Contains(v, "● in use") {
+		t.Errorf("status column missing:\n%s", v)
+	}
+}
+
+func TestSpaceMarksVolumeWithoutMovingAndToggles(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	m = selectVolume(m, "scratch")
+	m, cmd := press(t, m, spaceKey())
+	if cmd != nil || volCursorName(m) != "scratch" || !m.marked["scratch"] {
+		t.Fatalf("cmd=%v cursor=%q marked=%v", cmd != nil, volCursorName(m), m.marked)
+	}
+	if got := volRows(m)[2]; got != "✓ scratch|○ unused" {
+		t.Errorf("row = %q", got)
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "✓ scratch") {
+		t.Error("marker not visible on screen")
+	}
+	m, _ = press(t, m, spaceKey())
+	if m.marked["scratch"] || volRows(m)[2] != "  scratch|○ unused" {
+		t.Errorf("unmark: marked=%v row=%q", m.marked, volRows(m)[2])
+	}
+}
+
+func TestMarksSurviveRefreshByNameAndSwitchAndAreDroppedWhenGone(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	for _, n := range []string{"scratch", "logs"} {
+		m = selectVolume(m, n)
+		m, _ = press(t, m, spaceKey())
+	}
+	// the list comes back in another order: marks follow the names
+	reordered := []volume.Volume{sampleVolumes()[3], sampleVolumes()[0], sampleVolumes()[2], sampleVolumes()[1]}
+	m.setVolumes(reordered)
+	if got := volRows(m); got[0] != "✓ logs|○ unused" || got[2] != "✓ scratch|○ unused" || got[1] != "  pgdata|● in use" {
+		t.Errorf("rows after reorder = %v", got)
+	}
+	// switching to images and back keeps them
+	m, _ = press(t, m, key("["))
+	m, cmd := press(t, m, key("]"))
+	m = feedVol(m, cmd)
+	if !m.marked["scratch"] || !m.marked["logs"] {
+		t.Errorf("marks lost on switch: %v", m.marked)
+	}
+	// logs disappears: its mark goes, scratch stays
+	m.setVolumes(sampleVolumes()[:3])
+	if m.marked["logs"] || !m.marked["scratch"] || len(m.marked) != 1 {
+		t.Errorf("marks = %v", m.marked)
+	}
+	// and a volume that comes back later is not silently marked again
+	m.setVolumes(sampleVolumes())
+	if m.marked["logs"] {
+		t.Error("a mark must not come back with the volume")
+	}
+}
+
+func TestSpaceStillCollapsesGroupsAndIsNotMarkInImages(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	// pane 1 keeps collapsing
+	m.setContainers(sampleContainers())
+	m = selectNamed(m, "valkey")
+	m.focusPane(paneContainers)
+	m, _ = press(t, m, spaceKey())
+	if len(m.collapsed) == 0 || len(m.marked) != 0 {
+		t.Errorf("collapsed=%v marked=%v", m.collapsed, m.marked)
+	}
+	// images view: space is the table's page down, no mark
+	m.focusPane(paneImages)
+	m, _ = press(t, m, key("[")) // back to images
+	m.imageTable.SetRows([]table.Row{{"a", "1"}, {"b", "1"}, {"c", "1"}, {"d", "1"}})
+	m, _ = press(t, m, spaceKey())
+	if m.imageTable.Cursor() == 0 || len(m.marked) != 0 {
+		t.Errorf("images: cursor=%d marked=%v", m.imageTable.Cursor(), m.marked)
+	}
+	// details pane: nothing
+	m.focusPane(paneInfo)
+	m, _ = press(t, m, spaceKey())
+	if len(m.marked) != 0 {
+		t.Error("space in pane 3 must not mark")
+	}
+}
+
+func TestEnterAndClickLoadVolumeDetails(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	f.all[0].Labels = map[string]string{"env": "dev", "app": "x"}
+	m := volumesModel(f)
+	m.setVolumes(append([]volume.Volume(nil), f.all...))
+
+	m = selectVolume(m, "pgdata")
+	m, _ = press(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.source != paneVolumes || m.focus != paneImages {
+		t.Errorf("source=%d focus=%d", m.source, m.focus)
+	}
+	for _, want := range []string{"Name: pgdata", "Status: In use by: db (running)", "Driver: local", "Format: ext4",
+		"Capacity: 512.0 GiB", "provisioned", "Created: ", "Mount source: /vols/pgdata/volume.img", "Labels:", "  app=x", "  env=dev"} {
+		if !strings.Contains(m.infoBox, want) {
+			t.Errorf("details lack %q:\n%s", want, m.infoBox)
+		}
+	}
+	if strings.Index(m.infoBox, "app=x") > strings.Index(m.infoBox, "env=dev") {
+		t.Error("labels must be sorted")
+	}
+
+	// stopped user, listed with its state; several users sorted
+	cs := append(volContainers(), container.Container{ID: "aa", State: "running", Volumes: []string{"cache"}})
+	m.setContainers(cs)
+	m = selectVolume(m, "cache")
+	m, _ = press(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(m.infoBox, "Status: In use by: aa (running), old (stopped)") {
+		t.Errorf("details:\n%s", m.infoBox)
+	}
+	// unused, no labels
+	m = selectVolume(m, "scratch")
+	m, _ = press(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(m.infoBox, "Status: Unused") || strings.Contains(m.infoBox, "Labels") {
+		t.Errorf("details:\n%s", m.infoBox)
+	}
+	// the tab bar behaves as for images: nothing active, still drawn
+	if out := ansi.Strip(m.View()); !strings.Contains(out, "Info") || !strings.Contains(out, "Stats") {
+		t.Error("tab bar missing")
+	}
+	m = selectVolume(m, "logs")
+	m.focusPane(paneContainers)
+	y := yOf(t, m, "scratch")
+	m, _ = press(t, m, click(5, y))
+	if volCursorName(m) != "scratch" || m.focus != paneImages || m.source != paneVolumes || !strings.Contains(m.infoBox, "Name: scratch") {
+		t.Errorf("click: cursor=%q focus=%d source=%d info=%q", volCursorName(m), m.focus, m.source, m.infoBox)
+	}
+}
+
+func TestClickOnVolumeHeaderOrEmptyAreaOnlyFocuses(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	m = selectVolume(m, "cache")
+	m.focusPane(paneContainers)
+	_, _, topH, bottomH := m.layout()
+	for _, y := range []int{topH + 1, topH + 2, topH + bottomH - 3} {
+		next, cmd := m.Update(click(5, y))
+		got := next.(model)
+		if got.focus != paneImages || volCursorName(got) != "cache" || cmd != nil || got.source == paneVolumes {
+			t.Errorf("y=%d: focus=%d cursor=%q source=%d", y, got.focus, volCursorName(got), got.source)
+		}
+	}
+}
+
+func TestDeleteWithNoDeletableTargetShowsReasonAndNoModal(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	m = selectVolume(m, "cache")
+	m, cmd := press(t, m, key("d"))
+	if m.volConfirm != nil || cmd != nil || len(f.calls()) != 0 || m.deleting {
+		t.Fatalf("confirm=%v cmd=%v calls=%v", m.volConfirm != nil, cmd != nil, f.calls())
+	}
+	if m.infoBox != "cache is in use by old" || m.source != paneVolumes {
+		t.Errorf("info = %q", m.infoBox)
+	}
+	// several marked, all in use: every reason is listed
+	for _, n := range []string{"pgdata", "cache"} {
+		m = selectVolume(m, n)
+		m, _ = press(t, m, spaceKey())
+	}
+	m, cmd = press(t, m, key("d"))
+	if m.volConfirm != nil || cmd != nil || m.infoBox != "pgdata is in use by db\ncache is in use by old" {
+		t.Errorf("confirm=%v info=%q", m.volConfirm != nil, m.infoBox)
+	}
+}
+
+func TestDeleteModalListsNamesSkippedAndDataLossWarning(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	for _, n := range []string{"scratch", "pgdata", "logs"} {
+		m = selectVolume(m, n)
+		m, _ = press(t, m, spaceKey())
+	}
+	m, cmd := press(t, m, key("d"))
+	if m.volConfirm == nil || cmd != nil || len(f.calls()) != 0 {
+		t.Fatalf("modal expected, nothing deleted: confirm=%v cmd=%v", m.volConfirm != nil, cmd != nil)
+	}
+	if got := strings.Join(m.volConfirm.names, ","); got != "scratch,logs" {
+		t.Errorf("names = %q (list order, in-use dropped)", got)
+	}
+	view := ansi.Strip(m.View())
+	for _, want := range []string{"Delete 2 volumes?", "• scratch", "• logs", "1 in use, skipped", "pgdata is in use by db",
+		"permanently destroys its data", "y confirm", "esc"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("modal lacks %q:\n%s", want, view)
+		}
+	}
+	if lipgloss.Height(m.View()) != 40 || lipgloss.Width(m.View()) != 120 {
+		t.Error("modal must fill the terminal")
+	}
+	for _, size := range [][2]int{{80, 24}, {40, 14}, {30, 10}} {
+		m.resize(size[0], size[1])
+		out := m.View()
+		if lipgloss.Height(out) > size[1] || lipgloss.Width(out) > size[0] {
+			t.Errorf("modal %v overflows: %dx%d", size, lipgloss.Width(out), lipgloss.Height(out))
+		}
+	}
+}
+
+func TestDeleteWithoutMarksTargetsCursorRow(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	m = selectVolume(m, "scratch")
+	m, _ = press(t, m, key("d"))
+	if m.volConfirm == nil || strings.Join(m.volConfirm.names, ",") != "scratch" || !strings.Contains(ansi.Strip(m.View()), "Delete volume?") {
+		t.Fatalf("confirm = %+v", m.volConfirm)
+	}
+	// marks win over the cursor
+	m.volConfirm = nil
+	m = selectVolume(m, "logs")
+	m, _ = press(t, m, spaceKey())
+	m = selectVolume(m, "scratch")
+	m, _ = press(t, m, key("d"))
+	if m.volConfirm == nil || strings.Join(m.volConfirm.names, ",") != "logs" {
+		t.Errorf("confirm = %+v", m.volConfirm)
+	}
+}
+
+func TestVolumeConfirmCancelAndIgnoredKeys(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	open := func() model {
+		m := selectVolume(volumesModel(f), "scratch")
+		m, _ = press(t, m, key("d"))
+		return m
+	}
+	for name, k := range map[string]tea.Msg{"n": key("n"), "esc": tea.KeyMsg{Type: tea.KeyEsc}} {
+		next, cmd := open().Update(k)
+		if got := next.(model); got.volConfirm != nil || cmd != nil || got.deleting {
+			t.Errorf("%s: confirm=%v cmd=%v deleting=%v", name, got.volConfirm != nil, cmd != nil, got.deleting)
+		}
+	}
+	for name, k := range map[string]tea.Msg{
+		"x": key("x"), "enter": tea.KeyMsg{Type: tea.KeyEnter}, "tab": tea.KeyMsg{Type: tea.KeyTab}, "space": spaceKey(),
+		"down": tea.KeyMsg{Type: tea.KeyDown}, "d": key("d"), "p": key("p"), "v": key("v"), "]": key("]"), "[": key("["), "right": tea.KeyMsg{Type: tea.KeyRight}, "?": key("?"), "q": key("q"), "Y": key("Y"),
+	} {
+		m := open()
+		cursor := m.volumeTable.Cursor()
+		next, cmd := m.Update(k)
+		got := next.(model)
+		if got.volConfirm == nil || cmd != nil || got.deleting || got.focus != paneImages || got.volumeTable.Cursor() != cursor || got.menu != nil || !got.volumesView || len(got.marked) != 0 {
+			t.Errorf("%s: not ignored", name)
+		}
+	}
+	if len(f.calls()) != 0 {
+		t.Errorf("nothing may be deleted: %v", f.calls())
+	}
+	_, cmd := open().Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil {
+		t.Fatal("ctrl+c must quit")
+	}
+	if _, ok := runCmd(cmd, 100*time.Millisecond)[0].(tea.QuitMsg); !ok {
+		t.Error("ctrl+c must produce QuitMsg")
+	}
+}
+
+func TestVolumeConfirmModalBlocksMouse(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := selectVolume(volumesModel(f), "scratch")
+	m, _ = press(t, m, key("d"))
+	leftW, _, _, _ := m.layout()
+	for _, c := range []tea.MouseMsg{click(5, 3), click(leftW+5, 5), click(5, m.height-3), {X: 5, Y: 5, Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress}} {
+		next, cmd := m.Update(c)
+		got := next.(model)
+		if got.volConfirm == nil || cmd != nil || got.focus != paneImages || got.source != m.source || got.volumeTable.Cursor() != m.volumeTable.Cursor() {
+			t.Errorf("mouse %+v not ignored", c)
+		}
+	}
+}
+
+func TestVolumeConfirmRunsExactNamesAndReportsFromRelist(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	for _, n := range []string{"scratch", "logs"} {
+		m = selectVolume(m, n)
+		m, _ = press(t, m, spaceKey())
+	}
+	m = selectVolume(m, "scratch")
+	m, _ = press(t, m, key("d"))
+	listsBefore := f.listCalls
+	m, cmd := press(t, m, key("y"))
+	if cmd == nil || m.volConfirm != nil || !m.deleting || m.infoBox != "Deleting..." {
+		t.Fatalf("confirm: cmd=%v confirm=%v deleting=%v info=%q", cmd != nil, m.volConfirm != nil, m.deleting, m.infoBox)
+	}
+	if len(f.calls()) != 0 {
+		t.Fatal("deletion must run in the command, not in Update")
+	}
+	// one deletion at a time
+	if next, cmd2 := m.Update(key("d")); next.(model).volConfirm != nil || cmd2 != nil {
+		t.Error("d while deleting must be ignored")
+	}
+	m = feedVol(m, cmd)
+	got := f.calls()
+	var all []string
+	for _, c := range got {
+		all = append(all, c...)
+	}
+	sort.Strings(all)
+	if strings.Join(all, ",") != "logs,scratch" {
+		t.Errorf("delete received %v, want exactly logs and scratch", got)
+	}
+	for _, c := range got {
+		for _, n := range c {
+			if strings.HasPrefix(n, "-") || n == "" {
+				t.Errorf("bad name %q", n)
+			}
+		}
+	}
+	if f.listCalls != listsBefore+1 {
+		t.Errorf("listCalls = %d, want one re-list", f.listCalls-listsBefore)
+	}
+	if m.deleting || m.source != paneVolumes {
+		t.Errorf("deleting=%v source=%d", m.deleting, m.source)
+	}
+	if !strings.Contains(m.infoBox, "Deleted 2 volumes: ") || !strings.Contains(m.infoBox, "scratch") || !strings.Contains(m.infoBox, "logs") {
+		t.Errorf("info = %q", m.infoBox)
+	}
+	if len(m.volumes) != 2 || len(m.marked) != 0 || strings.Join(f.names(), ",") != "pgdata,cache" {
+		t.Errorf("volumes=%d marked=%v remaining=%v", len(m.volumes), m.marked, f.names())
+	}
+	if c := m.volumeTable.Cursor(); c < 0 || c >= len(m.volumes) {
+		t.Errorf("cursor = %d", c)
+	}
+	if m.volumeTable.Columns()[0].Title != "Name" {
+		t.Errorf("title = %q", m.volumeTable.Columns()[0].Title)
+	}
+}
+
+func TestVolumeDeleteIsReportedFromRealStateNotFromCLIAnswer(t *testing.T) {
+	// the CLI answers fine (exit 0) but the volume is still there; the other fails loudly
+	f := &fakeVolumes{all: sampleVolumes(), silent: map[string]bool{"scratch": true}, failMsg: map[string]string{"logs": "failed to delete volume 'logs': busy"}}
+	m := volumesModel(f)
+	for _, n := range []string{"scratch", "logs"} {
+		m = selectVolume(m, n)
+		m, _ = press(t, m, spaceKey())
+	}
+	m, _ = press(t, m, key("d"))
+	m, cmd := press(t, m, key("y"))
+	m = feedVol(m, cmd)
+	if strings.Contains(m.infoBox, "Deleted") {
+		t.Errorf("nothing was deleted: %q", m.infoBox)
+	}
+	for _, want := range []string{"Failed to delete scratch: still exists after delete", "Failed to delete logs: failed to delete volume 'logs': busy"} {
+		if !strings.Contains(m.infoBox, want) {
+			t.Errorf("info lacks %q:\n%s", want, m.infoBox)
+		}
+	}
+	if len(m.volumes) != 4 {
+		t.Errorf("volumes = %d, want 4 (all still there)", len(m.volumes))
+	}
+	// failed volumes are still there: marks stay so the user can retry
+	if !m.marked["scratch"] || !m.marked["logs"] {
+		t.Errorf("marks = %v", m.marked)
+	}
+}
+
+func TestVolumeDeleteMixedResult(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes(), failMsg: map[string]string{"logs": "failed to delete volume 'logs': busy"}}
+	m := volumesModel(f)
+	for _, n := range []string{"scratch", "logs"} {
+		m = selectVolume(m, n)
+		m, _ = press(t, m, spaceKey())
+	}
+	m, _ = press(t, m, key("d"))
+	m, cmd := press(t, m, key("y"))
+	m = feedVol(m, cmd)
+	if !strings.Contains(m.infoBox, "Deleted 1 volume: scratch") || !strings.Contains(m.infoBox, "Failed to delete logs: failed to delete volume 'logs': busy") {
+		t.Errorf("info:\n%s", m.infoBox)
+	}
+	if m.marked["scratch"] || !m.marked["logs"] || len(m.volumes) != 3 {
+		t.Errorf("marks=%v volumes=%d", m.marked, len(m.volumes))
+	}
+}
+
+func TestVolumeNewlyInUseAtConfirmIsDropped(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	for _, n := range []string{"scratch", "logs"} {
+		m = selectVolume(m, n)
+		m, _ = press(t, m, spaceKey())
+	}
+	m, _ = press(t, m, key("d"))
+	// while the modal is open a container starts using scratch
+	m.setContainers(append(volContainers(), container.Container{ID: "late", State: "created", Volumes: []string{"scratch"}}))
+	m, cmd := press(t, m, key("y"))
+	m = feedVol(m, cmd)
+	if got := f.calls(); len(got) != 1 || strings.Join(got[0], ",") != "logs" {
+		t.Errorf("delete calls = %v, want only logs", got)
+	}
+	if strings.Join(f.names(), ",") != "pgdata,cache,scratch" {
+		t.Errorf("remaining = %v", f.names())
+	}
+	if !strings.Contains(m.infoBox, "Skipped: scratch is in use by late") {
+		t.Errorf("info = %q", m.infoBox)
+	}
+}
+
+func TestVolumeAllNewlyInUseAtConfirmCallsNothing(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := selectVolume(volumesModel(f), "scratch")
+	m, _ = press(t, m, key("d"))
+	m.setContainers(append(volContainers(), container.Container{ID: "late", State: "running", Volumes: []string{"scratch"}}))
+	listsBefore := f.listCalls
+	m, cmd := press(t, m, key("y"))
+	if cmd != nil || m.deleting || len(f.calls()) != 0 || f.listCalls != listsBefore {
+		t.Errorf("cmd=%v deleting=%v calls=%v", cmd != nil, m.deleting, f.calls())
+	}
+	if !strings.Contains(m.infoBox, "Nothing deleted") || !strings.Contains(m.infoBox, "scratch is in use by late") {
+		t.Errorf("info = %q", m.infoBox)
+	}
+}
+
+func TestVolumeDeleteKeepsCursorValidAndReplacesShownDetails(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	m = selectVolume(m, "logs") // last row
+	m, _ = press(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(m.infoBox, "Name: logs") {
+		t.Fatal("details not shown")
+	}
+	m, _ = press(t, m, key("d"))
+	m, cmd := press(t, m, key("y"))
+	m = feedVol(m, cmd)
+	if strings.Contains(m.infoBox, "Name: logs") || m.infoBox != "Deleted 1 volume: logs" {
+		t.Errorf("info = %q", m.infoBox)
+	}
+	if c := m.volumeTable.Cursor(); c != 2 || volCursorName(m) != "scratch" {
+		t.Errorf("cursor=%d name=%q", c, volCursorName(m))
+	}
+}
+
+func TestDeletingTheLastVolumeLeavesEmptyList(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()[2:3]}
+	m := volumesModel(f)
+	m, _ = press(t, m, key("d"))
+	m, cmd := press(t, m, key("y"))
+	m = feedVol(m, cmd)
+	if rows := volRows(m); len(rows) != 1 || !strings.Contains(rows[0], "No volumes") || m.volumeTable.Cursor() != 0 {
+		t.Errorf("rows=%v cursor=%d", rows, m.volumeTable.Cursor())
+	}
+	if _, ok := m.selectedVolume(); ok {
+		t.Error("no volume may be selected")
+	}
+}
+
+func TestVolumeDeleteErrorsOfRelistAreShown(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := selectVolume(volumesModel(f), "scratch")
+	m, _ = press(t, m, key("d"))
+	m, cmd := press(t, m, key("y"))
+	f.listErr = errors.New("cli gone")
+	m = feedVol(m, cmd)
+	if !strings.Contains(m.infoBox, "Could not refresh volumes: cli gone") || !strings.Contains(m.infoBox, "Not verified: scratch") || strings.Contains(m.infoBox, "Deleted") {
+		t.Errorf("info = %q", m.infoBox)
+	}
+	if len(m.volumes) != 4 {
+		t.Error("the old list stays when the refresh fails")
+	}
+}
+
+func TestStaleVolumeListAnswerIsIgnored(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	stale := volumesListMsg{gen: m.volGen - 1, volumes: nil}
+	next, _ := m.Update(stale)
+	if len(next.(model).volumes) != 4 {
+		t.Error("a stale answer must be dropped")
+	}
+	// a list requested before a deletion started is stale once it runs
+	m = selectVolume(m, "scratch")
+	m, _ = press(t, m, key("d"))
+	old := volumesListMsg{gen: m.volGen, volumes: sampleVolumes()}
+	m, _ = press(t, m, key("y"))
+	next, _ = m.Update(old)
+	if got := next.(model); len(got.volumes) != 4 || got.infoBox != "Deleting..." {
+		t.Errorf("stale list applied: volumes=%d info=%q", len(got.volumes), got.infoBox)
+	}
+}
+
+func TestDeleteKeyScopesWithVolumesAndImages(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	// images view: d still goes to the dangling flow, volumes untouched
+	fi := &fakeImages{all: sampleImages()}
+	m := imagesModel(fi)
+	m.listVolumes = f.list
+	m.deleteVolumes = f.del
+	m = selectImage(m, sampleImages()[1].Reference)
+	m, _ = press(t, m, key("d"))
+	if m.confirm == nil || m.volConfirm != nil {
+		t.Error("d in the images view must open the image confirmation")
+	}
+	// volumes view: p does nothing, d does not reach images
+	m = volumesModel(f)
+	m.images = sampleImages()
+	m.imageTable.SetRows([]table.Row{{"a", "1"}})
+	m = selectVolume(m, "scratch")
+	m, cmd := press(t, m, key("p"))
+	if m.confirm != nil || m.volConfirm != nil || cmd != nil || m.deleting || m.infoBox != "" {
+		t.Errorf("p in volumes: confirm=%v vol=%v info=%q", m.confirm != nil, m.volConfirm != nil, m.infoBox)
+	}
+	m, _ = press(t, m, key("d"))
+	if m.confirm != nil || m.volConfirm == nil {
+		t.Error("d in the volumes view must open the volume confirmation only")
+	}
+	// elsewhere d is unchanged: the focused table keeps it
+	m.volConfirm = nil
+	m.setContainers(uiContainers(30))
+	m.focusPane(paneContainers)
+	before := m.containersTable.Cursor()
+	m, _ = press(t, m, key("d"))
+	if m.containersTable.Cursor() == before || m.volConfirm != nil {
+		t.Error("d in pane 1 must still reach the containers table")
+	}
+	m.focusPane(paneInfo)
+	m, _ = press(t, m, key("d"))
+	if m.volConfirm != nil || m.confirm != nil {
+		t.Error("d in pane 3 must do nothing")
+	}
+}
+
+func TestVolumeViewKeysStillIgnoreStartStopRestart(t *testing.T) {
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := volumesModel(f)
+	for _, k := range []string{keyStart, keyStop, keyRestart} {
+		next, cmd := m.Update(key(k))
+		if got := next.(model); cmd != nil || len(got.pending) != 0 || got.infoBox != "" {
+			t.Errorf("%s in volumes view: cmd=%v pending=%v info=%q", k, cmd != nil, got.pending, got.infoBox)
+		}
+	}
+}
+
+func TestClassifyDeletion(t *testing.T) {
+	after := []volume.Volume{{Name: "b"}}
+	del, failed, unv := classifyDeletion([]string{"a", "b", "c"}, map[string]error{"c": errors.New("x")}, after, nil)
+	// the real state decides: c is gone although the CLI complained
+	if strings.Join(del, ",") != "a,c" || len(failed) != 1 || failed[0].name != "b" || failed[0].msg != "still exists after delete" || len(unv) != 0 {
+		t.Errorf("del=%v failed=%v unv=%v", del, failed, unv)
+	}
+	del, failed, unv = classifyDeletion([]string{"a", "b"}, map[string]error{"b": errors.New("boom")}, nil, errors.New("list"))
+	if len(del) != 0 || len(failed) != 1 || failed[0].msg != "boom" || strings.Join(unv, ",") != "a" {
+		t.Errorf("del=%v failed=%v unv=%v", del, failed, unv)
+	}
+}
+
+// --- keybindings menu ---
+
+func kt(t tea.KeyType) tea.Msg { return tea.KeyMsg{Type: t} }
+
+func openMenu(t *testing.T, m model) model {
+	t.Helper()
+	m, _ = press(t, m, key("?"))
+	if m.menu == nil {
+		t.Fatal("? must open the menu")
+	}
+	return m
+}
+
+func menuText(m model) string { return ansi.Strip(m.View()) }
+
+// menuModels are the contexts the menu can open in, one per section.
+func menuModels(t *testing.T) map[string]model {
+	t.Helper()
+	fi := &fakeImages{all: sampleImages()}
+	fv := &fakeVolumes{all: sampleVolumes()}
+	details := runningModel()
+	details.getContainer = fakeContainerDetails
+	details.focusPane(paneInfo)
+	imgInfo := selectImage(imagesModel(fi), sampleImages()[1].Reference)
+	imgInfo.loadImageInfo()
+	imgInfo.focusPane(paneInfo)
+	volInfo := volumesModel(fv)
+	volInfo.loadVolumeInfo()
+	volInfo.focusPane(paneInfo)
+	var copied []string
+	sel := copyModel(&copied)
+	sel.appendLogs([]string{"hello world"})
+	sel.focusPane(paneInfo)
+	x0, y0 := sel.logOrigin()
+	sel, _ = send(sel, click(x0, y0), motion(x0+4, y0))
+	return map[string]model{
+		"details-logs-selection": sel,
+		"containers":             runningModel(),
+		"images":                 imagesModel(fi),
+		"volumes":                volumesModel(fv),
+		"details-cont":           details,
+		"details-image":          imgInfo,
+		"details-vol":            volInfo,
+	}
+}
+
+func menuHeaders(m model) []string {
+	var out []string
+	for _, it := range buildMenuItems(m, "") {
+		if it.header {
+			out = append(out, it.label)
+		}
+	}
+	return out
+}
+
+// selCmd returns the menu row under the cursor.
+func selCmd(t *testing.T, m model) menuItem {
+	t.Helper()
+	it, ok := m.menuSelected()
+	if !ok {
+		t.Fatal("no selected menu item")
+	}
+	return it
+}
+
+// goTo moves the cursor with real key presses until it is on the command.
+func goTo(t *testing.T, m model, shortcut, descPrefix string) model {
+	t.Helper()
+	m, _ = press(t, m, kt(tea.KeyHome))
+	for i := 0; i < 80; i++ {
+		if it, ok := m.menuSelected(); ok && it.cmd.keys == shortcut && strings.HasPrefix(it.cmd.desc, descPrefix) {
+			return m
+		}
+		m, _ = press(t, m, kt(tea.KeyDown))
+	}
+	t.Fatalf("command %q %q not reachable:\n%s", shortcut, descPrefix, menuText(m))
+	return m
+}
+
+func rowInner(line string) string {
+	return strings.TrimSpace(strings.Trim(strings.TrimSpace(line), "│"))
+}
+
+// menuPos returns the screen cell of the row that shows the shortcut and desc.
+func menuPos(t *testing.T, m model, shortcut, descPrefix string) (x, y int) {
+	t.Helper()
+	for y, line := range strings.Split(menuText(m), "\n") {
+		inner := rowInner(line)
+		if strings.HasPrefix(inner, shortcut) && strings.Contains(inner, descPrefix) {
+			return ansi.StringWidth(line[:strings.Index(line, shortcut)]), y
+		}
+	}
+	t.Fatalf("row %q %q not on screen:\n%s", shortcut, descPrefix, menuText(m))
+	return 0, 0
+}
+
+func isQuit(cmd tea.Cmd) bool {
+	for _, msg := range runCmd(cmd, 200*time.Millisecond) {
+		if _, ok := msg.(tea.QuitMsg); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// --- adapted help tests (rules 1, 7, 9) ---
+
+func TestMenuListsEveryRegisteredCommand(t *testing.T) {
+	seen := map[string]bool{}
+	for name, m := range menuModels(t) {
+		if name != "details-logs-selection" { // a resize clears the selection
+			m.resize(120, 60)
+		}
+		m = openMenu(t, m)
+		out := menuText(m)
+		for _, it := range buildMenuItems(m, "") {
+			if it.header {
+				continue
+			}
+			seen[it.cmd.section+"|"+it.cmd.keys+"|"+it.cmd.desc] = true
+			if !strings.Contains(out, it.cmd.keys) || !strings.Contains(out, it.cmd.desc) {
+				t.Errorf("%s: menu missing %q / %q", name, it.cmd.keys, it.cmd.desc)
+			}
+		}
+	}
+	if len(commands) == 0 {
+		t.Fatal("empty registry")
+	}
+	for _, c := range commands {
+		if !seen[c.section+"|"+c.keys+"|"+c.desc] {
+			t.Errorf("command %q %q is never shown in any context", c.keys, c.desc)
+		}
+	}
+}
+
+func TestMenuToggleAndActionKeysOnEmptyList(t *testing.T) {
+	m := model{
+		containersTable: table.New(table.WithColumns([]table.Column{{Title: "C", Width: 5}}), table.WithFocused(true)),
+		width:           100, height: 40,
+	}
+	m = openMenu(t, m)
+	next, _ := m.Update(kt(tea.KeyEsc))
+	if next.(model).menu != nil {
+		t.Fatal("esc should close the menu")
+	}
+	m = next.(model)
+	for _, k := range []string{keyStart, keyStop, keyRestart} {
+		next, cmd := m.Update(key(k))
+		if cmd != nil || next.(model).infoBox != "No container selected" {
+			t.Errorf("%s with empty list: cmd=%v info=%q", k, cmd != nil, next.(model).infoBox)
+		}
+	}
+}
+
+func TestMenuListsCollapseShortcut(t *testing.T) {
+	found := false
+	for _, c := range commands {
+		if c.keys == "space" && c.desc == "Collapse / expand project group" && c.section == "Containers" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("registry lacks space in Containers")
+	}
+	if out := menuText(openMenu(t, runningModel())); !strings.Contains(out, "Collapse / expand project group") {
+		t.Error("menu does not list the collapse shortcut")
+	}
+}
+
+func TestMenuListsDeleteAndClickShortcuts(t *testing.T) {
+	m := imagesModel(&fakeImages{all: sampleImages()})
+	m.resize(120, 50)
+	out := menuText(openMenu(t, m))
+	for _, want := range []string{"Delete selected dangling image", "Delete all dangling images", "Images", "Click a row"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("menu lacks %q", want)
+		}
+	}
+}
+
+func TestMenuListsVolumeShortcuts(t *testing.T) {
+	m := volumesModel(&fakeVolumes{all: sampleVolumes()})
+	m.resize(120, 60)
+	out := menuText(openMenu(t, m))
+	for _, want := range []string{"Previous tab (Images / Volumes)", "Next tab (Images / Volumes)", "Click a tab", "Mark / unmark volume", "Delete marked volumes (or the selected one)", "Volumes", "Click a row"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("menu lacks %q", want)
+		}
+	}
+	if strings.Contains(out, "Collapse / expand project group") {
+		t.Error("container shortcuts must not show in the Volumes menu")
+	}
+}
+
+func TestMenuBlocksClicksAndNothingReachesPanels(t *testing.T) {
+	m := openMenu(t, uiModel(5))
+	// a click on a container row, outside the modal: closes, never opens it
+	next, cmd := m.Update(click(2, yOf(t, uiModel(5), "svc03")))
+	got := next.(model)
+	if cmd != nil || got.menu != nil || got.focus != paneContainers || got.source != paneContainers || got.infoBox != "" || selectedName(got) != selectedName(uiModel(5)) {
+		t.Errorf("click outside must only close: menu=%v focus=%d source=%d info=%q sel=%s", got.menu != nil, got.focus, got.source, got.infoBox, selectedName(got))
+	}
+}
+
+// --- rule 1: open and close ---
+
+func TestMenuOpensWithTitleAndFillsTerminal(t *testing.T) {
+	m := openMenu(t, uiModel(5))
+	out := menuText(m)
+	if !strings.Contains(out, "Keybindings: Containers") {
+		t.Errorf("title missing:\n%s", out)
+	}
+	if strings.Contains(out, "svc01") {
+		t.Error("the menu replaces the screen: panels must not show")
+	}
+	if lipgloss.Width(out) != 120 || lipgloss.Height(out) != 40 {
+		t.Errorf("size %dx%d", lipgloss.Width(out), lipgloss.Height(out))
+	}
+}
+
+func TestMenuCloseKeysAndCtrlC(t *testing.T) {
+	for _, k := range []tea.Msg{kt(tea.KeyEsc), key("q"), key("?")} {
+		m := openMenu(t, uiModel(5))
+		next, cmd := m.Update(k)
+		got := next.(model)
+		if got.menu != nil || cmd != nil || got.focus != paneContainers || got.infoBox != "" {
+			t.Errorf("%v: menu=%v cmd=%v focus=%d", k, got.menu != nil, cmd != nil, got.focus)
+		}
+		if isQuit(cmd) {
+			t.Errorf("%v must close, not quit", k)
+		}
+	}
+	_, cmd := openMenu(t, uiModel(5)).Update(kt(tea.KeyCtrlC))
+	if !isQuit(cmd) {
+		t.Error("ctrl+c must quit with the menu open")
+	}
+}
+
+func TestMenuIgnoredWhileConfirmModalIsOpen(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := selectImage(imagesModel(f), sampleImages()[1].Reference)
+	m, _ = press(t, m, key("d"))
+	if m.confirm == nil {
+		t.Fatal("confirm should be open")
+	}
+	m, cmd := press(t, m, key("?"))
+	if m.menu != nil || m.confirm == nil || cmd != nil {
+		t.Errorf("? must be ignored under a confirm modal: menu=%v", m.menu != nil)
+	}
+	v := volumesModel(&fakeVolumes{all: sampleVolumes()})
+	v = selectVolume(v, "scratch")
+	v, _ = press(t, v, key("d"))
+	v, _ = press(t, v, key("?"))
+	if v.menu != nil || v.volConfirm == nil {
+		t.Error("? must be ignored under the volume confirm modal")
+	}
+}
+
+// --- rule 2: sections ---
+
+func TestMenuSectionsFollowFocusAndGlobalIsLast(t *testing.T) {
+	want := map[string][]string{
+		"containers":             {"Containers", "Global"},
+		"images":                 {"Images", "Global"},
+		"volumes":                {"Volumes", "Global"},
+		"details-cont":           {"Details", "Global"},
+		"details-image":          {"Details", "Global"},
+		"details-vol":            {"Details", "Global"},
+		"details-logs-selection": {"Details", "Global"},
+	}
+	for name, m := range menuModels(t) {
+		if name != "details-logs-selection" {
+			m.resize(120, 60)
+		}
+		m = openMenu(t, m)
+		if got := strings.Join(menuHeaders(m), ","); got != strings.Join(want[name], ",") {
+			t.Errorf("%s: sections %s", name, got)
+		}
+		out := menuText(m)
+		first, last := strings.Index(out, want[name][0]), strings.LastIndex(out, "Global")
+		if first < 0 || last < first {
+			t.Errorf("%s: sections out of order on screen", name)
+		}
+	}
+}
+
+func TestMenuDetailsContentDependsOnSource(t *testing.T) {
+	ms := menuModels(t)
+	has := func(m model, shortcut string) bool {
+		for _, it := range buildMenuItems(m, "") {
+			if !it.header && it.cmd.section == "Details" && it.cmd.keys == shortcut {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(ms["details-cont"], "←") || !has(ms["details-cont"], "→") {
+		t.Error("container details must list the tab keys")
+	}
+	for _, n := range []string{"details-image", "details-vol"} {
+		if has(ms[n], "←") || has(ms[n], "→") {
+			t.Errorf("%s must not list tab keys", n)
+		}
+	}
+	if has(ms["details-cont"], "esc") {
+		t.Error("esc (clear selection) only shows with a selection")
+	}
+	var copied []string
+	m := copyModel(&copied)
+	m.appendLogs([]string{"hello world"})
+	m.focusPane(paneInfo)
+	x0, y0 := m.logOrigin()
+	m, _ = send(m, click(x0, y0), motion(x0+4, y0))
+	if !has(m, "esc") {
+		t.Error("esc must be listed while there is a selection")
+	}
+}
+
+func TestMenuInformationalRowsAreMarkedAndNotExecutable(t *testing.T) {
+	m := openMenu(t, runningModel())
+	n := 0
+	for _, it := range buildMenuItems(m, "") {
+		if it.header || it.cmd.executable() {
+			continue
+		}
+		n++
+		if it.selectable() {
+			t.Errorf("%q must not be selectable", it.cmd.desc)
+		}
+	}
+	if n < 2 {
+		t.Errorf("expected informational rows (click, ↑/↓, ?), got %d", n)
+	}
+	out := menuText(m)
+	if !strings.Contains(out, "· Click a row to open it") {
+		t.Errorf("informational mark missing:\n%s", out)
+	}
+}
+
+// --- rule 3: navigation and size ---
+
+func TestMenuViewFillsTerminalAtSeveralSizes(t *testing.T) {
+	for name, base := range menuModels(t) {
+		for _, sz := range [][2]int{{40, 10}, {80, 24}, {120, 40}, {200, 60}} {
+			next, _ := base.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+			m := openMenu(t, next.(model))
+			for _, filter := range []string{"", "e", "zzz"} {
+				if filter != "" {
+					m, _ = press(t, m, key("/"))
+					m = typeText(t, m, filter)
+				}
+				out := m.View()
+				if lipgloss.Width(out) != sz[0] || lipgloss.Height(out) != sz[1] {
+					t.Errorf("%s %v filter %q: size %dx%d", name, sz, filter, lipgloss.Width(out), lipgloss.Height(out))
+				}
+				if filter != "" {
+					m, _ = press(t, m, kt(tea.KeyEsc))
+				}
+			}
+		}
+	}
+}
+
+func TestMenuTinyTerminalsDoNotPanic(t *testing.T) {
+	for _, sz := range [][2]int{{1, 1}, {3, 2}, {5, 5}, {10, 3}, {20, 6}, {7, 30}} {
+		m := runningModel()
+		m.width, m.height = sz[0], sz[1]
+		m = openMenu(t, m)
+		for _, k := range []tea.Msg{kt(tea.KeyDown), kt(tea.KeyPgDown), kt(tea.KeyEnd), kt(tea.KeyUp), key("/"), key("a"), kt(tea.KeyBackspace), kt(tea.KeyEsc)} {
+			m, _ = press(t, m, k)
+			out := m.View()
+			if lipgloss.Width(out) != sz[0] || lipgloss.Height(out) != sz[1] {
+				t.Errorf("%v: size %dx%d", sz, lipgloss.Width(out), lipgloss.Height(out))
+			}
+		}
+		m, _ = press(t, m, click(0, 0))
+		m, _ = press(t, m, tea.MouseMsg{X: 0, Y: 0, Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress})
+	}
+}
+
+func TestMenuScrollKeepsSelectionVisible(t *testing.T) {
+	for _, filter := range []string{"", "e"} {
+		m := menuModels(t)["images"]
+		m.width, m.height = 40, 10
+		m = openMenu(t, m)
+		if filter != "" {
+			m, _ = press(t, m, key("/"))
+			m = typeText(t, m, filter)
+			m, _ = press(t, m, kt(tea.KeyEnter))
+		}
+		total := 0
+		for _, it := range buildMenuItems(m, filter) {
+			if !it.header && it.selectable() {
+				total++
+			}
+		}
+		if total <= 3 {
+			t.Fatalf("test needs more rows than fit, got %d", total)
+		}
+		check := func(step string) {
+			t.Helper()
+			it := selCmd(t, m)
+			found := false
+			for _, line := range strings.Split(menuText(m), "\n") {
+				if inner := rowInner(line); strings.HasPrefix(inner, it.cmd.keys) && strings.Contains(inner, ansi.Truncate(it.cmd.desc, 6, "")) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("filter %q %s: selected %q %q not visible:\n%s", filter, step, it.cmd.keys, it.cmd.desc, menuText(m))
+			}
+		}
+		check("start")
+		for i := 0; i < 30; i++ {
+			m, _ = press(t, m, kt(tea.KeyDown))
+			check(fmt.Sprintf("down %d", i))
+		}
+		for i := 0; i < 30; i++ {
+			m, _ = press(t, m, kt(tea.KeyUp))
+			check(fmt.Sprintf("up %d", i))
+		}
+		m, _ = press(t, m, kt(tea.KeyEnd))
+		check("end")
+		m, _ = press(t, m, kt(tea.KeyHome))
+		check("home")
+		m, _ = press(t, m, kt(tea.KeyPgDown))
+		check("pgdown")
+		if out := menuText(m); lipgloss.Height(out) != 10 || lipgloss.Width(out) != 40 {
+			t.Errorf("size %dx%d", lipgloss.Width(out), lipgloss.Height(out))
+		}
+	}
+}
+
+func TestMenuCursorSkipsHeadersAndInfoAndClampsAtEnds(t *testing.T) {
+	m := menuModels(t)["containers"]
+	m.resize(120, 60)
+	m = openMenu(t, m)
+	var seq []string
+	record := func() {
+		it := selCmd(t, m)
+		if it.header || !it.selectable() || !it.cmd.executable() {
+			t.Fatalf("cursor on a non selectable row: %+v", it)
+		}
+		seq = append(seq, it.cmd.keys+" "+it.cmd.desc)
+	}
+	m, _ = press(t, m, kt(tea.KeyHome))
+	record()
+	if !strings.HasPrefix(seq[0], "enter ") {
+		t.Errorf("first row = %q", seq[0])
+	}
+	for i := 0; i < 40; i++ {
+		m, _ = press(t, m, kt(tea.KeyDown))
+		record()
+	}
+	last := seq[len(seq)-1]
+	m, _ = press(t, m, kt(tea.KeyDown))
+	if it := selCmd(t, m); it.cmd.keys+" "+it.cmd.desc != last {
+		t.Error("down at the end must clamp (no wrap)")
+	}
+	if !strings.HasPrefix(last, "q, ctrl+c ") {
+		t.Errorf("last selectable = %q, want Quit", last)
+	}
+	m, _ = press(t, m, kt(tea.KeyHome))
+	m, _ = press(t, m, kt(tea.KeyUp))
+	if it := selCmd(t, m); it.cmd.keys != "enter" {
+		t.Error("up at the start must clamp (no wrap)")
+	}
+	m, _ = press(t, m, key("j"))
+	a := selCmd(t, m).cmd.keys
+	m, _ = press(t, m, kt(tea.KeyDown))
+	m, _ = press(t, m, key("k"))
+	if selCmd(t, m).cmd.keys != a {
+		t.Error("j/down then k must come back")
+	}
+	m, _ = press(t, m, key("G"))
+	if it := selCmd(t, m); it.cmd.keys+" "+it.cmd.desc != last {
+		t.Error("G goes to the last row")
+	}
+	m, _ = press(t, m, key("g"))
+	if selCmd(t, m).cmd.keys != "enter" {
+		t.Error("g goes to the first row")
+	}
+	m, _ = press(t, m, kt(tea.KeyPgDown))
+	if selCmd(t, m).cmd.keys == "enter" {
+		t.Error("pgdown must move")
+	}
+	m, _ = press(t, m, kt(tea.KeyPgUp))
+	m, _ = press(t, m, kt(tea.KeyPgUp))
+	if selCmd(t, m).cmd.keys != "enter" {
+		t.Error("pgup must clamp at the start")
+	}
+}
+
+func TestMenuFooterShowsPositionAndHints(t *testing.T) {
+	m := menuModels(t)["containers"]
+	m.resize(120, 60)
+	m = openMenu(t, m)
+	total := 0
+	for _, it := range buildMenuItems(m, "") {
+		if !it.header && it.selectable() {
+			total++
+		}
+	}
+	out := menuText(m)
+	if !strings.Contains(out, fmt.Sprintf("1 of %d", total)) {
+		t.Errorf("footer lacks 1 of %d:\n%s", total, out)
+	}
+	if !strings.Contains(out, "enter: execute  /: filter  esc: close") {
+		t.Errorf("hints missing:\n%s", out)
+	}
+	m, _ = press(t, m, kt(tea.KeyDown))
+	m, _ = press(t, m, kt(tea.KeyDown))
+	if !strings.Contains(menuText(m), fmt.Sprintf("3 of %d", total)) {
+		t.Error("footer must follow the cursor")
+	}
+}
+
+func TestMenuSelectedRowIsHighlighted(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	defer lipgloss.SetColorProfile(prev)
+	m := menuModels(t)["containers"]
+	m.resize(120, 60)
+	m = openMenu(t, m)
+	n := 0
+	for _, line := range strings.Split(m.View(), "\n") {
+		if strings.Contains(line, "48;5;57") {
+			n++
+			if !strings.Contains(ansi.Strip(line), "Load details of the selection") {
+				t.Errorf("highlight on the wrong row: %q", ansi.Strip(line))
+			}
+		}
+	}
+	if n != 1 {
+		t.Errorf("exactly one highlighted row expected, got %d", n)
+	}
+}
+
+// --- pure helpers ---
+
+func TestMenuMoveIsPureAndSkipsUnselectable(t *testing.T) {
+	sel := menuItem{cmd: command{keys: "a", msg: key("a").(tea.KeyMsg)}, enabled: true}
+	items := []menuItem{{header: true, label: "S"}, sel, {cmd: command{keys: "i"}}, sel, {header: true, label: "T"}, sel}
+	for _, c := range []struct{ from, delta, want int }{
+		{1, 1, 3}, {3, 1, 5}, {5, 1, 5}, {1, -1, 1}, {1, 99, 5}, {5, -99, 1},
+	} {
+		if got := menuMove(items, c.from, c.delta); got != c.want {
+			t.Errorf("menuMove(%d, %d) = %d, want %d", c.from, c.delta, got, c.want)
+		}
+	}
+	if got := menuMove(nil, 0, 1); got != -1 && got != 0 {
+		t.Errorf("empty: %d", got)
+	}
+}
+
+func TestMenuWindowKeepsCursorInside(t *testing.T) {
+	cases := []struct{ off, cur, total, h, want int }{
+		{0, 0, 20, 5, 0},
+		{0, 4, 20, 5, 0},
+		{0, 5, 20, 5, 1},
+		{10, 3, 20, 5, 3},
+		{0, 19, 20, 5, 15},
+		{15, 19, 20, 5, 15},
+		{9, 2, 4, 5, 0},
+		{0, 0, 0, 5, 0},
+		{3, 3, 20, 0, 3},
+	}
+	for _, c := range cases {
+		if got := menuWindow(c.off, c.cur, c.total, c.h); got != c.want {
+			t.Errorf("menuWindow%+v = %d", c, got)
+		}
+	}
+}
+
+// --- rule 4: execute ---
+
+func TestMenuEnterOnDeleteImageOpensConfirm(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := selectImage(imagesModel(f), sampleImages()[1].Reference)
+	m = openMenu(t, m)
+	m = goTo(t, m, "d", "Delete selected dangling image")
+	next, cmd := m.Update(kt(tea.KeyEnter))
+	got := next.(model)
+	if got.menu != nil || got.confirm == nil || got.focus != paneImages {
+		t.Fatalf("menu=%v confirm=%v focus=%d", got.menu != nil, got.confirm != nil, got.focus)
+	}
+	if len(got.confirm.refs) != 1 || got.confirm.refs[0] != sampleImages()[1].Reference {
+		t.Errorf("refs = %v", got.confirm.refs)
+	}
+	if cmd != nil || len(f.deletedRefs()) != 0 {
+		t.Error("nothing runs before the user confirms")
+	}
+	direct, _ := selectImage(imagesModel(&fakeImages{all: sampleImages()}), sampleImages()[1].Reference).Update(key("d"))
+	if !reflect.DeepEqual(direct.(model).confirm, got.confirm) {
+		t.Error("menu and key must give the same confirm state")
+	}
+}
+
+func TestMenuEnterOnSpaceCollapsesGroupAndKeepsFocus(t *testing.T) {
+	m := openMenu(t, selectNamed(menuModels(t)["containers"], "valkey"))
+	m = goTo(t, m, "space", "Collapse")
+	m, _ = press(t, m, kt(tea.KeyEnter))
+	if m.menu != nil || !m.collapsed["deploy"] || m.focus != paneContainers {
+		t.Errorf("menu=%v collapsed=%v focus=%d", m.menu != nil, m.collapsed, m.focus)
+	}
+	if got := strings.Join(rowTitles(m), "|"); !strings.HasPrefix(got, "▸ deploy|") {
+		t.Errorf("rows = %s", got)
+	}
+}
+
+func TestMenuEnterOnNextTabSwitchesViewAndChainsCommand(t *testing.T) {
+	fv := &fakeVolumes{all: sampleVolumes()}
+	m := imagesModel(&fakeImages{all: sampleImages()})
+	m.listVolumes = fv.list
+	m.volumeTable = volumesModel(fv).volumeTable
+	m = openMenu(t, m)
+	m = goTo(t, m, "]", "Next tab")
+	next, cmd := m.Update(kt(tea.KeyEnter))
+	m = next.(model)
+	if m.menu != nil || !m.volumesView || m.focus != paneImages || cmd == nil {
+		t.Fatalf("menu=%v volumes=%v focus=%d cmd=%v", m.menu != nil, m.volumesView, m.focus, cmd != nil)
+	}
+	m = feedVol(m, cmd)
+	if len(m.volumes) != 4 || fv.listCalls == 0 {
+		t.Errorf("the async list must run: volumes=%d calls=%d", len(m.volumes), fv.listCalls)
+	}
+}
+
+func TestMenuHasNoVRowAndListsTabRowsInTheRightContexts(t *testing.T) {
+	ms := menuModels(t)
+	has := func(m model, section, keys string) bool {
+		for _, it := range buildMenuItems(m, "") {
+			if !it.header && it.cmd.section == section && it.cmd.keys == keys {
+				return true
+			}
+		}
+		return false
+	}
+	for name, m := range ms {
+		for _, it := range buildMenuItems(m, "") {
+			if !it.header && it.cmd.keys == "v" {
+				t.Errorf("%s: menu still has a v row", name)
+			}
+		}
+	}
+	for name, sec := range map[string]string{"images": "Images", "volumes": "Volumes"} {
+		for _, k := range []string{"[", "]", "←/→", "click tab"} {
+			if !has(ms[name], sec, k) {
+				t.Errorf("%s lacks %q", name, k)
+			}
+		}
+	}
+	for _, k := range []string{"[", "]"} {
+		if !has(ms["details-cont"], "Details", k) {
+			t.Errorf("container details lack %q", k)
+		}
+		for _, n := range []string{"details-image", "details-vol"} {
+			if has(ms[n], "Details", k) {
+				t.Errorf("%s must not list %q", n, k)
+			}
+		}
+		if has(ms["containers"], "Containers", k) {
+			t.Errorf("pane 1 has no tabs: it must not list %q", k)
+		}
+	}
+	for _, n := range []string{"containers", "details-cont"} {
+		if has(ms[n], "Images", "[") || has(ms[n], "Volumes", "]") {
+			t.Errorf("%s shows pane 2 tab rows", n)
+		}
+	}
+}
+
+func TestMenuClickTabRowIsInformational(t *testing.T) {
+	for _, sec := range []string{"Images", "Volumes"} {
+		found := false
+		for _, c := range commands {
+			if c.section == sec && c.keys == "click tab" {
+				found = true
+				if c.executable() || !strings.Contains(c.desc, "Click a tab to switch") {
+					t.Errorf("%s: %+v", sec, c)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s lacks the click-a-tab row", sec)
+		}
+	}
+}
+
+func TestMenuExecuteKeepsLogStreamInSync(t *testing.T) {
+	f := newFakeFollow()
+	m := logsModel(f)
+	m.containerTab = containerInfoTab
+	m = selectNamed(m, "valkey")
+	m = openMenu(t, m)
+	m = goTo(t, m, "→", "Next tab")
+	next, cmd := m.Update(kt(tea.KeyEnter))
+	m = next.(model)
+	if m.containerTab != containerLogsTab || m.menu != nil {
+		t.Fatalf("tab=%s menu=%v", m.containerTab, m.menu != nil)
+	}
+	runCmd(cmd, 50*time.Millisecond)
+	waitFor(t, "logs stream opened by the executed key", func() bool { return f.openCount() == 1 })
+	m.stopLogs()
+}
+
+func TestMenuExecuteQuitStopsLogs(t *testing.T) {
+	f := newFakeFollow()
+	m := logsModel(f)
+	m = selectNamed(m, "valkey")
+	runCmd(m.syncLogs(), 20*time.Millisecond)
+	waitFor(t, "open", func() bool { return f.openCount() == 1 })
+	m = openMenu(t, m)
+	m = goTo(t, m, "q, ctrl+c", "Quit")
+	_, cmd := m.Update(kt(tea.KeyEnter))
+	if !isQuit(cmd) {
+		t.Error("executing Quit must quit")
+	}
+	waitFor(t, "cancel on quit", func() bool { return f.cancelCount() == 1 })
+}
+
+// --- rule 5: disabled ---
+
+func TestCommandStateIsPureAndGivesReasons(t *testing.T) {
+	find := func(m model, shortcut, desc string) command {
+		for _, c := range commands {
+			if c.keys == shortcut && strings.HasPrefix(c.desc, desc) && (c.when == nil || c.when(m)) {
+				return c
+			}
+		}
+		t.Fatalf("no command %q %q for this context", shortcut, desc)
+		return command{}
+	}
+	fi := &fakeImages{all: sampleImages()}
+	img := imagesModel(fi)
+	img.setContainers([]container.Container{{ID: "used", Name: "used", Image: sampleImages()[3].Reference, State: "running"}})
+	empty := imagesModel(&fakeImages{all: []image.Image{sampleImages()[0], sampleImages()[2]}})
+	fv := &fakeVolumes{all: sampleVolumes()}
+	vol := selectVolume(volumesModel(fv), "pgdata")
+	noCont := newTestModel()
+	noCont.setContainers(nil)
+	run := runningModel()
+
+	cases := []struct {
+		name    string
+		m       model
+		cmd     command
+		enabled bool
+		reason  string
+	}{
+		{"start none", noCont, find(noCont, "u", "Start"), false, "No container selected"},
+		{"start ok", run, find(run, "u", "Start"), true, ""},
+		{"d tagged", selectImage(img, sampleImages()[0].Reference), find(img, "d", "Delete selected"), false, "Only dangling images can be deleted"},
+		{"d dangling ok", selectImage(img, sampleImages()[1].Reference), find(img, "d", "Delete selected"), true, ""},
+		{"d in use", selectImage(img, sampleImages()[3].Reference), find(img, "d", "Delete selected"), false, "In use by used"},
+		{"p none", empty, find(empty, "p", "Delete all"), false, "No dangling images"},
+		{"p ok", img, find(img, "p", "Delete all"), true, ""},
+		{"vol d in use", vol, find(vol, "d", "Delete marked"), false, "pgdata is in use by db"},
+		{"vol d ok", selectVolume(vol, "scratch"), find(vol, "d", "Delete marked"), true, ""},
+		{"quit", run, find(run, "q, ctrl+c", "Quit"), true, ""},
+	}
+	for _, c := range cases {
+		info, conf, vconf := c.m.infoBox, c.m.confirm, c.m.volConfirm
+		en, reason := c.m.commandState(c.cmd)
+		if en != c.enabled || reason != c.reason {
+			t.Errorf("%s: got (%v, %q), want (%v, %q)", c.name, en, reason, c.enabled, c.reason)
+		}
+		if c.m.infoBox != info || c.m.confirm != conf || c.m.volConfirm != vconf || len(fi.deletedRefs()) != 0 || len(fv.calls()) != 0 {
+			t.Errorf("%s: commandState had side effects", c.name)
+		}
+	}
+}
+
+func TestMenuDisabledCommandShowsReasonAndKeepsMenuOpen(t *testing.T) {
+	fi := &fakeImages{all: sampleImages()}
+	m := selectImage(imagesModel(fi), sampleImages()[0].Reference) // tagged: not deletable
+	m = openMenu(t, m)
+	m = goTo(t, m, "d", "Delete selected dangling image")
+	next, cmd := m.Update(kt(tea.KeyEnter))
+	got := next.(model)
+	if got.menu == nil || got.confirm != nil || cmd != nil || got.infoBox != m.infoBox || got.source != m.source {
+		t.Fatalf("a disabled command must do nothing: menu=%v confirm=%v info=%q", got.menu != nil, got.confirm != nil, got.infoBox)
+	}
+	if out := menuText(got); !strings.Contains(out, "Only dangling images can be deleted") {
+		t.Errorf("reason not shown:\n%s", out)
+	}
+	if len(fi.deletedRefs()) != 0 {
+		t.Error("no CLI call")
+	}
+	got, _ = press(t, got, kt(tea.KeyDown))
+	if strings.Contains(menuText(got), "Only dangling images can be deleted") {
+		t.Error("the reason must go when the cursor moves")
+	}
+}
+
+func TestMenuDisabledOnVolumeInUseAndNoContainer(t *testing.T) {
+	fv := &fakeVolumes{all: sampleVolumes()}
+	m := selectVolume(volumesModel(fv), "pgdata")
+	m = goTo(t, openMenu(t, m), "d", "Delete marked")
+	m, _ = press(t, m, kt(tea.KeyEnter))
+	if m.menu == nil || m.volConfirm != nil || !strings.Contains(menuText(m), "pgdata is in use by db") || len(fv.calls()) != 0 {
+		t.Error("in-use volume: reason, no modal, no call")
+	}
+	n := newTestModel()
+	n.setContainers(nil)
+	n = goTo(t, openMenu(t, n), "u", "Start")
+	n, cmd := press(t, n, kt(tea.KeyEnter))
+	if n.menu == nil || cmd != nil || !strings.Contains(menuText(n), "No container selected") || n.infoBox != "" {
+		t.Errorf("no container: menu=%v info=%q", n.menu != nil, n.infoBox)
+	}
+}
+
+// --- rule 6: filter ---
+
+func typeText(t *testing.T, m model, s string) model {
+	t.Helper()
+	for _, r := range s {
+		if r == ' ' {
+			m, _ = press(t, m, tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+			continue
+		}
+		m, _ = press(t, m, key(string(r)))
+	}
+	return m
+}
+
+func matchCount(m model, filter string) (rows int, headers []string) {
+	for _, it := range buildMenuItems(m, filter) {
+		if it.header {
+			headers = append(headers, it.label)
+		} else {
+			rows++
+		}
+	}
+	return
+}
+
+func TestMenuFilterTypesEveryRuneAndNarrowsLive(t *testing.T) {
+	m := menuModels(t)["containers"]
+	m.resize(120, 60)
+	m = openMenu(t, m)
+	all, _ := matchCount(m, "")
+	m, _ = press(t, m, key("/"))
+	if !strings.Contains(menuText(m), "Filter: █") {
+		t.Errorf("filter prompt missing:\n%s", menuText(m))
+	}
+	m = typeText(t, m, "q")
+	if m.menu == nil || !strings.Contains(menuText(m), "Filter: q█") {
+		t.Fatalf("q must be typed:\n%s", menuText(m))
+	}
+	rows, _ := matchCount(m, "q")
+	if rows == 0 || rows >= all {
+		t.Errorf("q narrows %d -> %d", all, rows)
+	}
+	for _, it := range buildMenuItems(m, "q") {
+		if it.header {
+			continue
+		}
+		if hay := strings.ToLower(it.cmd.keys + " " + it.cmd.desc + " " + it.cmd.section); !strings.Contains(hay, "q") {
+			t.Errorf("%q does not match q", hay)
+		}
+	}
+	m = typeText(t, m, "uit")
+	out := menuText(m)
+	if !strings.Contains(out, "Filter: quit█") || !strings.Contains(out, "Quit") || strings.Contains(out, "Next panel") {
+		t.Errorf("quit filter:\n%s", out)
+	}
+	if _, hs := matchCount(m, "quit"); strings.Join(hs, ",") != "Global" {
+		t.Errorf("headers = %v", hs)
+	}
+	if it := selCmd(t, m); it.cmd.keys != "q, ctrl+c" {
+		t.Errorf("cursor not on the first match: %q", it.cmd.keys)
+	}
+	m = typeText(t, m, " jk/")
+	if !strings.Contains(menuText(m), "Filter: quit jk/█") {
+		t.Errorf("j k / space must be text:\n%s", menuText(m))
+	}
+	for i := 0; i < 5; i++ {
+		m, _ = press(t, m, kt(tea.KeyBackspace))
+	}
+	if !strings.Contains(menuText(m), "Filter: qui█") {
+		t.Errorf("backspace:\n%s", menuText(m))
+	}
+	if rows, _ := matchCount(m, "qui"); rows == 0 {
+		t.Error("still matches")
+	}
+}
+
+func TestMenuFilterIsCaseInsensitiveOverKeyDescAndSection(t *testing.T) {
+	m := menuModels(t)["containers"]
+	m.resize(120, 60)
+	m = openMenu(t, m)
+	if rows, hs := matchCount(m, "GLOBAL"); rows < 5 || strings.Join(hs, ",") != "Global" {
+		t.Errorf("section match: rows=%d headers=%v", rows, hs)
+	}
+	if rows, _ := matchCount(m, "SHIFT+TAB"); rows != 1 {
+		t.Errorf("key match: %d", rows)
+	}
+	if rows, _ := matchCount(m, "restart cont"); rows != 1 {
+		t.Errorf("desc match: %d", rows)
+	}
+}
+
+func TestMenuFilterNoMatchShowsDimmedLine(t *testing.T) {
+	m := openMenu(t, runningModel())
+	m, _ = press(t, m, key("/"))
+	m = typeText(t, m, "zzzz")
+	out := menuText(m)
+	if !strings.Contains(out, "No matching commands") || strings.Contains(out, "Global") {
+		t.Errorf("no-match view:\n%s", out)
+	}
+	if _, ok := m.menuSelected(); ok {
+		t.Error("nothing is selectable")
+	}
+	m, _ = press(t, m, kt(tea.KeyEnter))
+	if m.menu == nil {
+		t.Fatal("enter keeps the menu")
+	}
+	m, cmd := press(t, m, kt(tea.KeyEnter))
+	if cmd != nil || m.menu == nil || !strings.Contains(menuText(m), "No matching commands") {
+		t.Error("enter on no match must do nothing")
+	}
+}
+
+func TestMenuFilterEnterKeepsItAndEscClearsThenCloses(t *testing.T) {
+	m := openMenu(t, runningModel())
+	m, _ = press(t, m, key("/"))
+	m = typeText(t, m, "tab")
+	m, cmd := press(t, m, kt(tea.KeyEnter))
+	if cmd != nil || m.menu == nil || m.menu.filtering || m.menu.filter != "tab" {
+		t.Fatalf("enter validates: %+v", m.menu)
+	}
+	if out := menuText(m); !strings.Contains(out, "Filter: tab (esc to clear)") {
+		t.Errorf("hint missing:\n%s", out)
+	}
+	m, _ = press(t, m, key("j"))
+	if m.menu == nil || m.menu.filter != "tab" {
+		t.Error("j must navigate, not type")
+	}
+	m, _ = press(t, m, kt(tea.KeyEsc))
+	if m.menu == nil || m.menu.filter != "" || m.menu.filtering {
+		t.Fatalf("first esc clears: %+v", m.menu)
+	}
+	if rows, _ := matchCount(m, ""); rows < 10 {
+		t.Error("full list back")
+	}
+	m, _ = press(t, m, kt(tea.KeyEsc))
+	if m.menu != nil {
+		t.Error("second esc closes")
+	}
+	m = openMenu(t, runningModel())
+	m, _ = press(t, m, key("/"))
+	m = typeText(t, m, "abc")
+	m, _ = press(t, m, kt(tea.KeyEsc))
+	if m.menu == nil || m.menu.filter != "" || m.menu.filtering {
+		t.Errorf("esc in filter mode clears: %+v", m.menu)
+	}
+	m = openMenu(t, runningModel())
+	m, _ = press(t, m, key("/"))
+	m = typeText(t, m, "tab")
+	m, _ = press(t, m, kt(tea.KeyEnter))
+	m, _ = press(t, m, key("q"))
+	if m.menu != nil {
+		t.Error("q closes in navigation mode")
+	}
+}
+
+func TestMenuFilteredEnterExecutesTheMatch(t *testing.T) {
+	m := openMenu(t, runningModel())
+	m, _ = press(t, m, key("/"))
+	m = typeText(t, m, "next panel")
+	m, _ = press(t, m, kt(tea.KeyEnter))
+	m, _ = press(t, m, kt(tea.KeyEnter))
+	if m.menu != nil || m.focus != paneImages {
+		t.Errorf("menu=%v focus=%d", m.menu != nil, m.focus)
+	}
+}
+
+func TestMenuCtrlCQuitsWhileFiltering(t *testing.T) {
+	m := openMenu(t, runningModel())
+	m, _ = press(t, m, key("/"))
+	m = typeText(t, m, "x")
+	_, cmd := m.Update(kt(tea.KeyCtrlC))
+	if !isQuit(cmd) {
+		t.Error("ctrl+c must quit while filtering")
+	}
+}
+
+// --- rule 8: mouse ---
+
+func TestMenuClickOnRowExecutes(t *testing.T) {
+	f := &fakeImages{all: sampleImages()}
+	m := selectImage(imagesModel(f), sampleImages()[1].Reference)
+	m = openMenu(t, m)
+	x, y := menuPos(t, m, "d ", "Delete selected")
+	got, _ := press(t, m, click(x, y))
+	if got.menu != nil || got.confirm == nil || got.focus != paneImages {
+		t.Errorf("click must execute: menu=%v confirm=%v focus=%d", got.menu != nil, got.confirm != nil, got.focus)
+	}
+}
+
+func TestMenuClickOnDisabledRowShowsReasonAndStays(t *testing.T) {
+	m := selectImage(imagesModel(&fakeImages{all: sampleImages()}), sampleImages()[0].Reference)
+	m = openMenu(t, m)
+	x, y := menuPos(t, m, "d ", "Delete selected")
+	got, cmd := press(t, m, click(x, y))
+	if got.menu == nil || got.confirm != nil || cmd != nil || !strings.Contains(menuText(got), "Only dangling images can be deleted") {
+		t.Error("disabled click: reason, stays open")
+	}
+}
+
+func TestMenuClickOnHeaderInfoRowAndTitleDoNothing(t *testing.T) {
+	m := openMenu(t, runningModel())
+	for name, row := range map[string][2]string{
+		"header": {"Containers", ""},
+		"info":   {"click", "Click a row"},
+		"title":  {"Keybindings", ""},
+	} {
+		x, y := menuPos(t, m, row[0], row[1])
+		got, cmd := press(t, m, click(x+1, y))
+		if got.menu == nil || cmd != nil || got.focus != m.focus || got.infoBox != m.infoBox || got.source != m.source {
+			t.Errorf("%s click must do nothing", name)
+		}
+	}
+}
+
+func TestMenuClickOutsideCloses(t *testing.T) {
+	m := openMenu(t, runningModel())
+	got, cmd := press(t, m, click(0, 0))
+	if got.menu != nil || cmd != nil || got.focus != paneContainers || got.source != m.source || got.infoBox != m.infoBox {
+		t.Error("click outside closes without touching the panels")
+	}
+}
+
+func TestMenuWheelMovesSelection(t *testing.T) {
+	m := openMenu(t, runningModel())
+	first := selCmd(t, m).cmd.keys
+	wheel := func(b tea.MouseButton) tea.Msg {
+		return tea.MouseMsg{X: 60, Y: 20, Button: b, Action: tea.MouseActionPress}
+	}
+	m, _ = press(t, m, wheel(tea.MouseButtonWheelDown))
+	if selCmd(t, m).cmd.keys == first {
+		t.Error("wheel down must move")
+	}
+	m, _ = press(t, m, wheel(tea.MouseButtonWheelUp))
+	if selCmd(t, m).cmd.keys != first {
+		t.Error("wheel up must come back")
+	}
+	if m.menu == nil || m.focus != paneContainers {
+		t.Error("wheel keeps the menu and the focus")
+	}
+}
+
+func TestMenuMotionAndReleaseAreIgnored(t *testing.T) {
+	m := openMenu(t, runningModel())
+	for _, a := range []tea.MouseAction{tea.MouseActionMotion, tea.MouseActionRelease} {
+		got, cmd := press(t, m, tea.MouseMsg{X: 0, Y: 0, Button: tea.MouseButtonLeft, Action: a})
+		if got.menu == nil || cmd != nil {
+			t.Errorf("action %v must be ignored", a)
+		}
+	}
+}
+
+// --- rule 9 ---
+
+func TestTabBarShowsKeysHint(t *testing.T) {
+	out := ansi.Strip(uiModel(3).View())
+	if !strings.Contains(out, "? keys") || strings.Contains(out, "? help") {
+		t.Errorf("tab bar:\n%s", out)
+	}
+}
+
+// --- consistency guard (rule 7) ---
+
+// effectCase prepares a model where the command is enabled and says what must
+// be observable after its key goes through the real Update.
+type effectCase struct {
+	model func(t *testing.T) model
+	check func(t *testing.T, before, after model, cmd tea.Cmd)
+}
+
+func checkPending(state string) func(*testing.T, model, model, tea.Cmd) {
+	return func(t *testing.T, b, a model, cmd tea.Cmd) {
+		if a.pending["valkey.deploy"] != state || cmd == nil {
+			t.Errorf("pending=%v cmd=%v", a.pending, cmd != nil)
+		}
+	}
+}
+
+func effectCases() map[string]effectCase {
+	img := func(*testing.T) model {
+		return selectImage(imagesModel(&fakeImages{all: sampleImages()}), sampleImages()[1].Reference)
+	}
+	vol := func(*testing.T) model {
+		return selectVolume(volumesModel(&fakeVolumes{all: sampleVolumes()}), "scratch")
+	}
+	run := func(*testing.T) model { m := runningModel(); m.getContainer = fakeContainerDetails; return m }
+	details := func(*testing.T) model {
+		m := run(nil)
+		m.infoBox = "before"
+		m.focusPane(paneInfo)
+		return m
+	}
+	tabChanged := func(t *testing.T, b, a model, _ tea.Cmd) {
+		if a.containerTab == b.containerTab {
+			t.Error("tab must change")
+		}
+	}
+	toVolumes := func(t *testing.T, b, a model, cmd tea.Cmd) {
+		if !a.volumesView || cmd == nil || a.focus != paneImages {
+			t.Error("view must switch to volumes and list them")
+		}
+	}
+	toImages := func(t *testing.T, b, a model, cmd tea.Cmd) {
+		if a.volumesView || a.focus != paneImages || !a.imageTable.Focused() {
+			t.Error("must go back to images")
+		}
+	}
+	return map[string]effectCase{
+		"Containers|enter": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.focus != paneInfo || a.source != paneContainers {
+				t.Errorf("focus=%d", a.focus)
+			}
+		}},
+		"Containers|space": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if !a.collapsed["deploy"] {
+				t.Error("group must collapse")
+			}
+		}},
+		"Containers|u": {run, checkPending("starting")},
+		"Containers|s": {run, checkPending("stopping")},
+		"Containers|r": {run, checkPending("restarting")},
+		"Containers|←": {run, tabChanged},
+		"Containers|→": {run, tabChanged},
+		"Images|enter": {img, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.source != paneImages || a.infoBox == "" {
+				t.Errorf("source=%d info=%q", a.source, a.infoBox)
+			}
+		}},
+		"Images|d": {img, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.confirm == nil {
+				t.Error("confirm must open")
+			}
+		}},
+		"Images|p": {img, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.confirm == nil || len(a.confirm.refs) != 2 {
+				t.Error("confirm must open for both dangling images")
+			}
+		}},
+		"Images|[":   {img, toVolumes},
+		"Images|]":   {img, toVolumes},
+		"Images|←/→": {img, toVolumes},
+		"Volumes|enter": {vol, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.source != paneVolumes || !strings.Contains(a.infoBox, "scratch") {
+				t.Errorf("source=%d info=%q", a.source, a.infoBox)
+			}
+		}},
+		"Volumes|space": {vol, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if !a.marked["scratch"] {
+				t.Error("volume must be marked")
+			}
+		}},
+		"Volumes|d": {vol, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.volConfirm == nil {
+				t.Error("volume confirm must open")
+			}
+		}},
+		"Volumes|[":   {vol, toImages},
+		"Volumes|]":   {vol, toImages},
+		"Volumes|←/→": {vol, toImages},
+		"Details|[":   {details, tabChanged},
+		"Details|]":   {details, tabChanged},
+		"Details|←":   {details, tabChanged},
+		"Details|→":   {details, tabChanged},
+		"Details|enter": {details, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.infoBox == "before" || !strings.Contains(a.infoBox, "valkey") {
+				t.Errorf("tab must reload: %q", a.infoBox)
+			}
+		}},
+		"Details|esc": {func(t *testing.T) model {
+			var copied []string
+			m := copyModel(&copied)
+			m.appendLogs([]string{"hello world"})
+			m.focusPane(paneInfo)
+			x0, y0 := m.logOrigin()
+			m, _ = send(m, click(x0, y0), motion(x0+4, y0))
+			return m
+		}, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if !b.logSel || a.logSel {
+				t.Errorf("selection must clear (before=%v after=%v)", b.logSel, a.logSel)
+			}
+		}},
+		"Global|tab": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.focus != paneImages {
+				t.Errorf("focus=%d", a.focus)
+			}
+		}},
+		"Global|shift+tab": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.focus != paneInfo {
+				t.Errorf("focus=%d", a.focus)
+			}
+		}},
+		"Global|q, ctrl+c": {run, func(t *testing.T, b, a model, cmd tea.Cmd) {
+			if !isQuit(cmd) {
+				t.Error("must quit")
+			}
+		}},
+	}
+}
+
+// TestRegistryMatchesRealKeyDispatch guards against drift: every executable
+// command, enabled in its context, must do something observable when its key
+// goes through the real Update, and be listed (enabled) in that context.
+func TestRegistryMatchesRealKeyDispatch(t *testing.T) {
+	cases := effectCases()
+	used := map[string]bool{}
+	for _, c := range commands {
+		if !c.executable() {
+			continue
+		}
+		id := c.section + "|" + c.keys
+		ec, ok := cases[id]
+		if !ok {
+			t.Errorf("executable command %q has no effect case: add one to effectCases", id)
+			continue
+		}
+		used[id] = true
+		t.Run(id, func(t *testing.T) {
+			m := ec.model(t)
+			found := false
+			for _, it := range buildMenuItems(m, "") {
+				if !it.header && it.cmd.section == c.section && it.cmd.keys == c.keys {
+					found = true
+					if !it.enabled {
+						t.Errorf("not enabled in its context: %s", it.reason)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("not listed in the menu of its context")
+			}
+			if en, reason := m.commandState(c); !en {
+				t.Fatalf("test context must enable the command: %s", reason)
+			}
+			next, cmd := m.Update(c.msg)
+			ec.check(t, m, next.(model), cmd)
+		})
+	}
+	for id := range cases {
+		if !used[id] {
+			t.Errorf("effect case %q matches no executable command", id)
+		}
+	}
+}
+
+func TestRegistryEntriesAreWellFormed(t *testing.T) {
+	for _, c := range commands {
+		if c.executable() && c.msg.String() == "" {
+			t.Errorf("%q %q: executable with an empty key", c.keys, c.desc)
+		}
+		if !c.executable() && len(c.msg.Runes) > 0 {
+			t.Errorf("%q %q: informational with a key", c.keys, c.desc)
+		}
+		if c.section == "" || c.desc == "" || c.keys == "" {
+			t.Errorf("incomplete command %+v", c)
+		}
+	}
+}
+
+// --- pane 2 tabs drawn in the top border ---
+
+func withANSI256(t *testing.T) {
+	t.Helper()
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
+}
+
+func TestBorderTabsLineHasExactWidthAndNeverPanics(t *testing.T) {
+	tabSets := [][]string{{"Images", "Volumes"}, {"A"}, {"Images", "Volumes", "Networks"}, nil, {"日本語", "ボリューム"}}
+	for _, tabs := range tabSets {
+		for w := 1; w <= 80; w++ {
+			for active := -1; active <= len(tabs); active++ {
+				for _, focused := range []bool{true, false} {
+					line := borderTabsLine(w, tabs, active, focused)
+					if got := lipgloss.Width(line); got != w {
+						t.Fatalf("tabs=%v w=%d active=%d focused=%v: width %d: %q", tabs, w, active, focused, got, ansi.Strip(line))
+					}
+					if strings.Contains(line, "\n") {
+						t.Fatalf("w=%d: multi-line", w)
+					}
+				}
+			}
+		}
+	}
+	if got := borderTabsLine(0, []string{"A"}, 0, true); got != "" {
+		t.Errorf("width 0 = %q", got)
+	}
+}
+
+func TestBorderTabsLineGlyphsCornersAndLabels(t *testing.T) {
+	tabs := []string{"Images", "Volumes"}
+	th := ansi.Strip(borderTabsLine(30, tabs, 0, true))
+	if want := "┏━Images━Volumes━━━━━━━━━━━━━┓"; th != want {
+		t.Errorf("focused = %q, want %q", th, want)
+	}
+	tn := ansi.Strip(borderTabsLine(30, tabs, 1, false))
+	if want := "┌─Images─Volumes─────────────┐"; tn != want {
+		t.Errorf("unfocused = %q, want %q", tn, want)
+	}
+	// tiny widths: corners stay, labels are cut or dropped
+	if got := ansi.Strip(borderTabsLine(2, tabs, 0, true)); got != "┏┓" {
+		t.Errorf("w=2 = %q", got)
+	}
+	if got := ansi.Strip(borderTabsLine(1, tabs, 0, false)); got != "┌" {
+		t.Errorf("w=1 = %q", got)
+	}
+	for w := 3; w <= 17; w++ {
+		got := ansi.Strip(borderTabsLine(w, tabs, 1, true))
+		if !strings.HasPrefix(got, "┏") || !strings.HasSuffix(got, "┓") {
+			t.Errorf("w=%d corners: %q", w, got)
+		}
+		if w < 17 && strings.Contains(got, "Images") && strings.Contains(got, "Volumes") {
+			t.Errorf("w=%d cannot hold both labels: %q", w, got)
+		}
+	}
+	if got := ansi.Strip(borderTabsLine(12, tabs, 1, true)); !strings.Contains(got, "…") {
+		t.Errorf("w=12 should cut labels with an ellipsis: %q", got)
+	}
+}
+
+func TestBorderTabsLineStylesActiveAndInactiveDifferently(t *testing.T) {
+	withANSI256(t)
+	tabs := []string{"Images", "Volumes"}
+	for _, focused := range []bool{true, false} {
+		first := borderTabsLine(30, tabs, 0, focused)
+		second := borderTabsLine(30, tabs, 1, focused)
+		if first == second {
+			t.Fatal("changing the active tab must change the styling")
+		}
+		for _, c := range []struct {
+			line, active, inactive string
+		}{{first, "Images", "Volumes"}, {second, "Volumes", "Images"}} {
+			ia, ii := strings.Index(c.line, c.active), strings.Index(c.line, c.inactive)
+			if ia < 0 || ii < 0 {
+				t.Fatalf("labels missing: %q", c.line)
+			}
+			// the escape sequences right before each label
+			pre := func(i int) string { return c.line[strings.LastIndex(c.line[:i], "\x1b["):i] }
+			if p := pre(ia); !strings.Contains(p, "48;5;57") || !strings.Contains(p, "38;5;229") || !strings.Contains(p, ";1") && !strings.Contains(p, "[1;") {
+				t.Errorf("active %q lacks the highlight: %q", c.active, p)
+			}
+			if p := pre(ii); !strings.Contains(p, "38;5;240") || strings.Contains(p, "48;5;57") {
+				t.Errorf("inactive %q is not dim: %q", c.inactive, p)
+			}
+		}
+	}
+	// the border keeps the pane colors: blue when focused, grey when not
+	if l := borderTabsLine(30, tabs, 0, true); !strings.Contains(l, "38;5;39") || !strings.HasPrefix(l, "\x1b[38;5;39m┏") {
+		t.Errorf("focused border is not blue: %q", l)
+	}
+	if l := borderTabsLine(30, tabs, 0, false); !strings.HasPrefix(l, "\x1b[38;5;240m┌") {
+		t.Errorf("unfocused border is not grey: %q", l)
+	}
+}
+
+func TestBorderTabSpansMatchRenderedLabels(t *testing.T) {
+	tabs := []string{"Images", "Volumes"}
+	for w := 1; w <= 80; w++ {
+		for active := 0; active < 2; active++ {
+			plain := []rune(ansi.Strip(borderTabsLine(w, tabs, active, true)))
+			spans := borderTabSpans(w, tabs, active)
+			prevEnd := 1
+			for _, sp := range spans {
+				if sp.start < prevEnd+1 && sp.start != 2 || sp.end > w-1 || sp.end <= sp.start {
+					t.Fatalf("w=%d: bad span %+v", w, sp)
+				}
+				if got := string(plain[sp.start:sp.end]); got != sp.text {
+					t.Fatalf("w=%d: rendered %q at %d..%d, span says %q", w, got, sp.start, sp.end, sp.text)
+				}
+				for x := sp.start; x < sp.end; x++ {
+					if idx, ok := tabAt(spans, x); !ok || idx != sp.idx {
+						t.Fatalf("w=%d: tabAt(%d) = %d,%v", w, x, idx, ok)
+					}
+				}
+				prevEnd = sp.end
+			}
+			for _, x := range []int{-1, 0, 1, w - 1, w, w + 5} {
+				if _, ok := tabAt(spans, x); ok {
+					t.Errorf("w=%d: border cell %d must not hit a tab", w, x)
+				}
+			}
+		}
+	}
+	// the usual layout: Images at 2..8, Volumes at 9..16
+	spans := borderTabSpans(40, tabs, 0)
+	if len(spans) != 2 || spans[0].start != 2 || spans[0].end != 8 || spans[1].start != 9 || spans[1].end != 16 {
+		t.Errorf("spans = %+v", spans)
+	}
+	if _, ok := tabAt(spans, 8); ok {
+		t.Error("the separator between labels is not a tab")
+	}
+}
+
+func tabsModel(t *testing.T) model {
+	t.Helper()
+	f := &fakeVolumes{all: sampleVolumes()}
+	m := imagesModel(&fakeImages{all: sampleImages()})
+	m.listVolumes = f.list
+	m.volumeTable = volumesModel(f).volumeTable
+	m.setContainers(volContainers())
+	m.setVolumes(sampleVolumes())
+	return m
+}
+
+func TestPane2TopBorderShowsTabs(t *testing.T) {
+	m := tabsModel(t)
+	_, _, topH, _ := m.layout()
+	lines := strings.Split(ansi.Strip(m.View()), "\n")
+	leftW, _, _, _ := m.layout()
+	top := ansi.Truncate(lines[topH], leftW, "")
+	if !strings.HasPrefix(top, "┏━Images━Volumes") || !strings.HasSuffix(top, "┓") {
+		t.Errorf("focused pane 2 top line = %q", top)
+	}
+	// header row says Name, not the view
+	hdr := ansi.Truncate(lines[topH+1], leftW, "")
+	if !strings.Contains(hdr, "Name · 2 dangling") || strings.Contains(hdr, "Images") || strings.Contains(hdr, "Volumes") {
+		t.Errorf("images header = %q", hdr)
+	}
+	m.focusPane(paneContainers)
+	lines = strings.Split(ansi.Strip(m.View()), "\n")
+	if top := ansi.Truncate(lines[topH], leftW, ""); !strings.HasPrefix(top, "┌─Images─Volumes") || !strings.HasSuffix(top, "┐") {
+		t.Errorf("unfocused pane 2 top line = %q", top)
+	}
+	// volumes view
+	m.focusPane(paneImages)
+	m.volumesView = true
+	m.focusPane(paneImages)
+	m.setVolumes(sampleVolumes())
+	lines = strings.Split(ansi.Strip(m.View()), "\n")
+	if hdr := ansi.Truncate(lines[topH+1], leftW, ""); !strings.Contains(hdr, "Name · 2 unused") || strings.Contains(hdr, "Volumes") || strings.Contains(hdr, "Images") {
+		t.Errorf("volumes header = %q", hdr)
+	}
+}
+
+func TestPane2ActiveTabIsHighlightedInView(t *testing.T) {
+	withANSI256(t)
+	m := tabsModel(t)
+	_, _, topH, _ := m.layout()
+	has := func(m model, label string) bool {
+		line := strings.Split(m.View(), "\n")[topH]
+		i := strings.Index(line, label)
+		if i < 0 {
+			t.Fatalf("%s not drawn", label)
+		}
+		return strings.Contains(line[strings.LastIndex(line[:i], "\x1b["):i], "48;5;57")
+	}
+	if !has(m, "Images") || has(m, "Volumes") {
+		t.Error("images view: Images must be the highlighted tab")
+	}
+	m.volumesView = true
+	if has(m, "Images") || !has(m, "Volumes") {
+		t.Error("volumes view: Volumes must be the highlighted tab")
+	}
+}
+
+func TestViewFillsTerminalWithTabsInBothViewsAndFocusStates(t *testing.T) {
+	for _, size := range [][2]int{{40, 10}, {80, 24}, {120, 40}, {200, 60}} {
+		for _, vols := range []bool{false, true} {
+			for _, p := range []pane{paneContainers, paneImages, paneInfo} {
+				m := tabsModel(t)
+				m.volumesView = vols
+				m.resize(size[0], size[1])
+				m.focusPane(p)
+				out := m.View()
+				if w, h := lipgloss.Width(out), lipgloss.Height(out); w != size[0] || h != size[1] {
+					t.Errorf("%v vols=%v focus=%d: %dx%d", size, vols, p, w, h)
+				}
+			}
+		}
+	}
+}
+
+func TestPane1AndPane3RenderUnchangedByTabs(t *testing.T) {
+	m := runningModel()
+	m.getContainer = fakeContainerDetails
+	m.focusPane(paneInfo)
+	out := strings.Split(ansi.Strip(m.View()), "\n")
+	leftW, _, topH, _ := m.layout()
+	if top := ansi.Truncate(out[0], leftW, ""); !strings.HasPrefix(top, "┌") || !strings.Contains(top, "─") || strings.Contains(top, "Images") || strings.Contains(top, "Volumes") {
+		t.Errorf("pane 1 top = %q", top)
+	}
+	if !strings.Contains(out[0][len(ansi.Truncate(out[0], leftW, "")):], "┏") {
+		t.Error("pane 3 keeps its own top border")
+	}
+	if strings.Contains(strings.Join(out[:topH], "\n"), "Images") {
+		t.Error("pane 1 must not show pane 2 tabs")
+	}
+}
+
+func TestClickOnPane2TabLabelsSwitchesAndFocuses(t *testing.T) {
+	fv := &fakeVolumes{all: sampleVolumes()}
+	m := tabsModel(t)
+	m.listVolumes = fv.list
+	m.focusPane(paneContainers)
+	_, _, topH, _ := m.layout()
+	spans := m.pane2Spans()
+	if len(spans) != 2 {
+		t.Fatalf("spans = %+v", spans)
+	}
+	next, cmd := m.Update(click(spans[1].start+1, topH))
+	m = next.(model)
+	if !m.volumesView || m.focus != paneImages || !m.volumeTable.Focused() || cmd == nil {
+		t.Fatalf("click Volumes: volumes=%v focus=%d cmd=%v", m.volumesView, m.focus, cmd != nil)
+	}
+	if fv.listCalls != 0 {
+		t.Error("listing must be a command")
+	}
+	m = feedVol(m, cmd)
+	if fv.listCalls != 1 {
+		t.Errorf("listCalls = %d", fv.listCalls)
+	}
+	// click Images from another pane: switch back and focus
+	m.focusPane(paneInfo)
+	next, cmd = m.Update(click(spans[0].start, topH))
+	m = next.(model)
+	if m.volumesView || m.focus != paneImages || !m.imageTable.Focused() || cmd != nil {
+		t.Errorf("click Images: volumes=%v focus=%d", m.volumesView, m.focus)
+	}
+	// clicking the active tab keeps the view, only focuses
+	m.focusPane(paneContainers)
+	next, cmd = m.Update(click(spans[0].start, topH))
+	m = next.(model)
+	if m.volumesView || m.focus != paneImages || cmd != nil {
+		t.Errorf("click active tab: volumes=%v focus=%d", m.volumesView, m.focus)
+	}
+	// rest of the border (corner, separator, past the labels): focus only
+	for _, x := range []int{0, 1, spans[0].end, spans[1].end, 20} {
+		m.focusPane(paneContainers)
+		next, cmd = m.Update(click(x, topH))
+		got := next.(model)
+		if got.volumesView || got.focus != paneImages || cmd != nil || got.source != m.source {
+			t.Errorf("click x=%d on the border: volumes=%v focus=%d", x, got.volumesView, got.focus)
+		}
+	}
+	// the border of pane 3 and pane 1 never switch anything
+	leftW, _, _, _ := m.layout()
+	for _, c := range []tea.MouseMsg{click(leftW+spans[1].start, topH), click(leftW+3, 0), click(spans[1].start, 0)} {
+		m.focusPane(paneImages)
+		next, _ = m.Update(c)
+		if next.(model).volumesView {
+			t.Errorf("click %+v switched the view", c)
+		}
+	}
+}
+
+func TestTabClicksAreBlockedByMenuAndModals(t *testing.T) {
+	m := tabsModel(t)
+	m.focusPane(paneContainers)
+	_, _, topH, _ := m.layout()
+	x := m.pane2Spans()[1].start
+	// confirm modal
+	c := m
+	c.confirm = &confirmState{refs: []string{sampleImages()[1].Reference}}
+	next, cmd := c.Update(click(x, topH))
+	if got := next.(model); got.volumesView || got.focus != paneContainers || cmd != nil {
+		t.Error("confirm modal must ignore the click")
+	}
+	v := m
+	v.volConfirm = &volConfirmState{}
+	next, cmd = v.Update(click(x, topH))
+	if got := next.(model); got.volumesView || got.focus != paneContainers || cmd != nil {
+		t.Error("volume modal must ignore the click")
+	}
+	// menu: the click goes to the menu, never to the panel underneath
+	o := openMenu(t, m)
+	next, cmd = o.Update(click(x, topH))
+	if got := next.(model); got.volumesView || got.focus != paneContainers || cmd != nil {
+		t.Errorf("menu: volumes=%v focus=%d cmd=%v", got.volumesView, got.focus, cmd != nil)
+	}
+}
+
+func TestFirstDataRowOfEachViewKeepsItsClickY(t *testing.T) {
+	// header row kept: with the real header style (title + border line) the
+	// first data row is 3 lines below the pane top, as before the tabs
+	m := tabsModel(t)
+	st := table.DefaultStyles()
+	st.Header = st.Header.BorderStyle(lipgloss.NormalBorder()).BorderBottom(true)
+	m.imageTable.SetStyles(st)
+	m.volumeTable.SetStyles(st)
+	_, _, topH, _ := m.layout()
+	y := topH + 3
+	if got := leftLine(m, y); !strings.Contains(got, "alpine") {
+		t.Fatalf("first image row not at y=%d: %q", y, got)
+	}
+	next, _ := m.Update(click(5, y))
+	got := next.(model)
+	if selectedRef(got) != sampleImages()[0].Reference || got.source != paneImages || got.imageTable.Cursor() != 0 {
+		t.Errorf("image click: sel=%q source=%d", selectedRef(got), got.source)
+	}
+	m.volumesView = true
+	m.focusPane(paneImages)
+	if got := leftLine(m, y); !strings.Contains(got, "pgdata") {
+		t.Fatalf("first volume row not at y=%d: %q", y, got)
+	}
+	next, _ = m.Update(click(5, y+1))
+	got = next.(model)
+	if volCursorName(got) != "cache" || got.source != paneVolumes {
+		t.Errorf("volume click: sel=%q source=%d", volCursorName(got), got.source)
 	}
 }

@@ -42,9 +42,13 @@ Press `enter` to select a resource (container or image) and see its details. On 
 
 Clicking a container or image row does the same as moving the cursor there and pressing `enter` (on a container the focus moves to the details panel). Clicking a project header, the table title or empty space only focuses the pane.
 
-The images pane also lists dangling images, the ones with no tag (they show `◌ name` with tag `<none>`, and the title counts them: `Images · 2 dangling`). With the images pane focused, `d` deletes the selected dangling image and `p` deletes all of them, after a confirmation (`y` confirms, `n` or `esc` cancels). Images used by a container (running or not) are never deleted: `d` answers `In use by <container>` and `p` skips them. Tagged images cannot be deleted from the app.
+The images pane also lists dangling images, the ones with no tag (they show `◌ name` with tag `<none>`, and the first column header counts them: `Name · 2 dangling`). With the images pane focused, `d` deletes the selected dangling image and `p` deletes all of them, after a confirmation (`y` confirms, `n` or `esc` cancels). Images used by a container (running or not) are never deleted: `d` answers `In use by <container>` and `p` skips them. Tagged images cannot be deleted from the app.
 
-Press `?` to open a modal with all keyboard shortcuts (`esc` or `?` closes it).
+Pane 2 has two tabs, Images and Volumes, drawn in its top border like lazygit (`┏━Images━Volumes━━┓`; the active one is highlighted). `]` / `[` (or `right` / `left`) with the pane focused switch between them, and clicking a tab label switches to it and focuses the pane. The view is remembered. The same `[` / `]` keys also move through the Info / Logs / Stats tabs of the details panel. The Volumes view lists `container volume list` each time you switch to it and after a deletion (it is not polled). Each row shows `● in use` or `○ unused`; a volume is in use when any container, running or stopped, mounts it (the first column header counts the unused ones: `Name · 2 unused`). `enter` or a click shows its details in the third pane: status (`In use by: db (running)` or `Unused`), driver, format, capacity, creation date, mount source and labels. The capacity is the size provisioned for the volume image, not the space it uses.
+
+To delete volumes, press `space` on a row to mark it (`✓`), then `d` deletes all marked volumes, or the selected one when none is marked. Volumes in use are never deleted: if every target is in use, `d` says which container uses each one; otherwise a confirmation lists the volumes that will be deleted (and the ones skipped), with a warning that **deleting a volume permanently destroys its data**. `y` confirms, `n` or `esc` cancels. When it ends the app lists the volumes again and reports what was really deleted and what failed. `p` does nothing for volumes: the app never prunes volumes.
+
+Press `?` to open the keybindings menu, a modal like lazygit's. It lists the actions of the focused panel (Containers, Images, Volumes or Details) and then the Global ones: key on the left, description on the right. Move with `up`/`down` (or `j`/`k`, `pgup`/`pgdown`, `home`/`end`, `g`/`G`, the mouse wheel); the footer shows `n of N`. Press `enter` (or click a row) to run the selected action: the menu closes and the app does exactly what pressing that key would do. Actions that cannot run now (for example `d` on a tagged image, or `u` with no container selected) are dimmed, and `enter` on them keeps the menu open and says why. Rows marked with `·` are informational (mouse actions) and cannot be run. Press `/` to filter by key, description or section (`enter` keeps the filter, `esc` clears it). `esc`, `q` or `?` closes the menu; `ctrl+c` still quits.
 
 On a selected container: `u` start, `s` stop, `r` restart. The list shows the change at once (`starting`, `stopping`, `restarting`) and then the real state. It also refreshes every second, so changes made from another terminal show up by themselves.
 
@@ -58,6 +62,7 @@ This is an alpha release, so you may find bugs and missing features. Currently, 
 - inspecting the details of a container
 - vieweing the state of images
 - inspecting the details of an image
+- viewing volumes, whether they are in use, and deleting the ones that are not
 
 ## Running
 
