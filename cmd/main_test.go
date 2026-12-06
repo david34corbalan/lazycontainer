@@ -212,16 +212,16 @@ func TestFocusedPaneHasDistinctBorder(t *testing.T) {
 func TestTabsCycleIncludesStats(t *testing.T) {
 	m := newTestModel()
 	seen := []string{}
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		m.cycleTab(1)
 		seen = append(seen, m.containerTab)
 	}
-	if strings.Join(seen, ",") != "Logs,Stats,Info" {
+	if strings.Join(seen, ",") != "Logs,Stats,Config,Info" {
 		t.Errorf("tab order = %v", seen)
 	}
 	m.cycleTab(-1)
-	if m.containerTab != containerStatsTab {
-		t.Errorf("left from Info = %q, want Stats", m.containerTab)
+	if m.containerTab != containerConfigTab {
+		t.Errorf("left from Info = %q, want Config", m.containerTab)
 	}
 }
 
@@ -1998,8 +1998,8 @@ func TestClickOnContainerOpensItLikeEnter(t *testing.T) {
 	m.getContainer = fakeContainerDetails
 	m.focusPane(paneImages) // focus elsewhere first
 	y := yOf(t, m, "billing-api")
-	next, _ := m.Update(click(5, y))
-	got := next.(model)
+	next, clickCmd := m.Update(click(5, y))
+	got := settle(next.(model), clickCmd) // the details load through a command now
 
 	if name := selectedName(got); name != "billing-api" {
 		t.Fatalf("selected %q, want billing-api", name)
@@ -2015,8 +2015,8 @@ func TestClickOnContainerOpensItLikeEnter(t *testing.T) {
 	e := runningModel()
 	e.getContainer = fakeContainerDetails
 	e = selectNamed(e, "billing-api")
-	nextE, _ := e.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	want := nextE.(model)
+	nextE, enterCmd := e.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	want := settle(nextE.(model), enterCmd)
 	if got.focus != want.focus || got.source != want.source || got.infoBox != want.infoBox {
 		t.Errorf("click != enter: focus %d/%d source %d/%d info %q / %q", got.focus, want.focus, got.source, want.source, got.infoBox, want.infoBox)
 	}
@@ -2025,6 +2025,7 @@ func TestClickOnContainerOpensItLikeEnter(t *testing.T) {
 func TestClickOnHeaderOrEmptyAreaOnlyFocuses(t *testing.T) {
 	m := runningModel()
 	m.getContainer = fakeContainerDetails
+	m.syncDetails() // the details of the selection are already loading: only the click is under test
 	m.infoBox = "untouched"
 	cursor := m.containersTable.Cursor()
 	leftW, _, topH, _ := m.layout()
@@ -2442,6 +2443,7 @@ func TestPruneDeletesOnlyFreeDanglingAndReportsSkipped(t *testing.T) {
 	m := imagesModel(f)
 	m.setContainers([]container.Container{{ID: "c9", Name: "c9", State: "running", Image: busy}})
 	m = selectImage(m, imgs[2].Reference)
+	m.syncDetails() // initial details load is not what this test is about
 
 	next, cmd := m.Update(key("p"))
 	m = next.(model)
@@ -2532,6 +2534,7 @@ func TestDeleteKeysOnlyActInImagesPane(t *testing.T) {
 func TestStartStopRestartStillIgnoreImagesPane(t *testing.T) {
 	m := imagesModel(&fakeImages{all: sampleImages()})
 	m.setContainers(uiContainers(3))
+	m.syncDetails() // initial details load is not what this test is about
 	for _, k := range []string{keyStart, keyStop, keyRestart} {
 		next, cmd := m.Update(key(k))
 		if got := next.(model); cmd != nil || len(got.pending) != 0 {
@@ -2777,6 +2780,7 @@ func TestVNoLongerSwitchesAnything(t *testing.T) {
 	f := &fakeVolumes{all: sampleVolumes()}
 	m := imagesModel(&fakeImages{all: sampleImages()})
 	m.listVolumes = f.list
+	m.syncDetails() // reconcile the (empty) details panel before taking the snapshot
 	before := ansi.Strip(m.View())
 	next, cmd := m.Update(key("v"))
 	got := next.(model)
@@ -2805,7 +2809,7 @@ func TestPane2Tabs(t *testing.T) {
 	seq := []struct {
 		k    string
 		want string
-	}{{"]", containerLogsTab}, {"]", containerStatsTab}, {"]", containerInfoTab}, {"[", containerStatsTab}, {"[", containerLogsTab}}
+	}{{"]", containerLogsTab}, {"]", containerStatsTab}, {"]", containerConfigTab}, {"]", containerInfoTab}, {"[", containerConfigTab}, {"[", containerStatsTab}, {"[", containerLogsTab}}
 	for _, st := range seq {
 		next, cmd := m.Update(key(st.k))
 		m = next.(model)
@@ -3515,7 +3519,10 @@ func menuModels(t *testing.T) map[string]model {
 	sel.focusPane(paneInfo)
 	x0, y0 := sel.logOrigin()
 	sel, _ = send(sel, click(x0, y0), motion(x0+4, y0))
+	cfgDetails := details
+	cfgDetails.containerTab = containerConfigTab
 	return map[string]model{
+		"details-config":         cfgDetails,
 		"details-logs-selection": sel,
 		"containers":             runningModel(),
 		"images":                 imagesModel(fi),
@@ -3749,6 +3756,7 @@ func TestMenuSectionsFollowFocusAndGlobalIsLast(t *testing.T) {
 		"details-cont":           {"Details", "Global"},
 		"details-image":          {"Details", "Global"},
 		"details-vol":            {"Details", "Global"},
+		"details-config":         {"Details", "Global"},
 		"details-logs-selection": {"Details", "Global"},
 	}
 	for name, m := range menuModels(t) {
@@ -4288,7 +4296,8 @@ func TestMenuDisabledOnVolumeInUseAndNoContainer(t *testing.T) {
 	n.setContainers(nil)
 	n = goTo(t, openMenu(t, n), "u", "Start")
 	n, cmd := press(t, n, kt(tea.KeyEnter))
-	if n.menu == nil || cmd != nil || !strings.Contains(menuText(n), "No container selected") || n.infoBox != "" {
+	// the reconciliation after the keypress shows the empty selection in the details
+	if n.menu == nil || cmd != nil || !strings.Contains(menuText(n), "No container selected") || n.infoBox != "No container selected" {
 		t.Errorf("no container: menu=%v info=%q", n.menu != nil, n.infoBox)
 	}
 }
@@ -4655,7 +4664,8 @@ func effectCases() map[string]effectCase {
 		"Details|]":   {details, tabChanged},
 		"Details|←":   {details, tabChanged},
 		"Details|→":   {details, tabChanged},
-		"Details|enter": {details, func(t *testing.T, b, a model, _ tea.Cmd) {
+		"Details|enter": {details, func(t *testing.T, b, a model, cmd tea.Cmd) {
+			a = settle(a, cmd) // the reload is a command
 			if a.infoBox == "before" || !strings.Contains(a.infoBox, "valkey") {
 				t.Errorf("tab must reload: %q", a.infoBox)
 			}
@@ -5039,6 +5049,7 @@ func TestClickOnPane2TabLabelsSwitchesAndFocuses(t *testing.T) {
 
 func TestTabClicksAreBlockedByMenuAndModals(t *testing.T) {
 	m := tabsModel(t)
+	m.syncDetails() // the initial details load is not under test
 	m.focusPane(paneContainers)
 	_, _, topH, _ := m.layout()
 	x := m.pane2Spans()[1].start
@@ -5090,5 +5101,880 @@ func TestFirstDataRowOfEachViewKeepsItsClickY(t *testing.T) {
 	got = next.(model)
 	if volCursorName(got) != "cache" || got.source != paneVolumes {
 		t.Errorf("volume click: sel=%q source=%d", volCursorName(got), got.source)
+	}
+}
+
+// --- live details (Info / Config) ---
+
+// fakeDetails replaces the inspect CLI for the Info and Config tabs. It
+// counts the calls: they only happen when a command runs, never in Update or
+// View.
+type fakeDetails struct {
+	mu    sync.Mutex
+	info  []string
+	cfg   []string
+	fail  map[string]error
+	cfgOf func(id string) string
+}
+
+func (f *fakeDetails) details(id string) (container.ContainerDetails, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.info = append(f.info, id)
+	if err := f.fail[id]; err != nil {
+		return container.ContainerDetails{}, err
+	}
+	return container.ContainerDetails{ID: id, Image: "img-" + id}, nil
+}
+
+func (f *fakeDetails) config(id string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cfg = append(f.cfg, id)
+	if err := f.fail["cfg:"+id]; err != nil {
+		return "", err
+	}
+	if f.cfgOf != nil {
+		return f.cfgOf(id), nil
+	}
+	return fakeConfigText(id, 40), nil
+}
+
+func (f *fakeDetails) infoCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.info...)
+}
+
+func (f *fakeDetails) cfgCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.cfg...)
+}
+
+const longEnv = 400
+
+// fakeConfigText is an indented inspect-like JSON with a 400 character line
+// near the top and filler entries to scroll. It never contains the letter Z
+// outside of that long line.
+func fakeConfigText(id string, filler int) string {
+	var b strings.Builder
+	b.WriteString("[\n  {\n")
+	fmt.Fprintf(&b, "    \"id\": \"%s\",\n", id)
+	fmt.Fprintf(&b, "    \"env\": \"A=%s\",\n", strings.Repeat("Z", longEnv))
+	b.WriteString("    \"flags\": {\n      \"on\": true,\n      \"off\": false,\n      \"none\": null,\n      \"ratio\": -1.5,\n      \"empty\": []\n    },\n")
+	for i := 0; i < filler; i++ {
+		fmt.Fprintf(&b, "    \"f%02d\": %d,\n", i, i)
+	}
+	b.WriteString("    \"last\": 1\n  }\n]")
+	return b.String()
+}
+
+func detailsModel(f *fakeDetails) model {
+	m := newTestModel()
+	m.getContainer = f.details
+	m.getConfig = f.config
+	m.setContainers(sampleContainers())
+	return selectNamed(m, "valkey")
+}
+
+// settle runs a command and feeds the details answers back through Update.
+func settle(m model, cmd tea.Cmd) model {
+	for _, msg := range runCmd(cmd, 200*time.Millisecond) {
+		if _, ok := msg.(detailsMsg); ok {
+			next, _ := m.Update(msg)
+			m = next.(model)
+		}
+	}
+	return m
+}
+
+// answers runs a command and returns the details answers it produced.
+func answers(cmd tea.Cmd) []tea.Msg {
+	var out []tea.Msg
+	for _, msg := range runCmd(cmd, 200*time.Millisecond) {
+		if _, ok := msg.(detailsMsg); ok {
+			out = append(out, msg)
+		}
+	}
+	return out
+}
+
+// primed is a model whose details of the selected container already loaded.
+func primed(t *testing.T, f *fakeDetails, tab string) model {
+	t.Helper()
+	m := detailsModel(f)
+	m.containerTab = tab
+	next, cmd := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = settle(next.(model), cmd)
+	return m
+}
+
+func upd(m model, msg tea.Msg) (model, tea.Cmd) {
+	next, cmd := m.Update(msg)
+	return next.(model), cmd
+}
+
+func TestInfoLoadsForTheSelectionWithoutEnter(t *testing.T) {
+	f := &fakeDetails{}
+	m := detailsModel(f)
+	next, cmd := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = next.(model)
+	if n := len(f.infoCalls()); n != 0 {
+		t.Fatalf("Update must not call the CLI itself, calls=%d", n)
+	}
+	if cmd == nil {
+		t.Fatal("the selected container must be loaded by a command")
+	}
+	m = settle(m, cmd)
+	if !strings.Contains(m.infoBox, "ID: valkey.deploy") || len(f.infoCalls()) != 1 {
+		t.Errorf("info=%q calls=%v", m.infoBox, f.infoCalls())
+	}
+	_ = m.View()
+	if n := len(f.infoCalls()); n != 1 {
+		t.Errorf("View must not call the CLI, calls=%d", n)
+	}
+}
+
+func TestInfoFollowsCursorKeysUpAndDown(t *testing.T) {
+	f := &fakeDetails{}
+	m := primed(t, f, containerInfoTab)
+	before := len(f.infoCalls())
+	m, cmd := upd(m, tea.KeyMsg{Type: tea.KeyDown})
+	if len(f.infoCalls()) != before {
+		t.Fatal("Update must not call the CLI")
+	}
+	if !strings.Contains(m.infoBox, "valkey.deploy") {
+		t.Errorf("previous content stays while the answer is pending: %q", m.infoBox)
+	}
+	m = settle(m, cmd)
+	if !strings.Contains(m.infoBox, "ID: platform_postgres") {
+		t.Errorf("down: %q", m.infoBox)
+	}
+	m, cmd = upd(m, tea.KeyMsg{Type: tea.KeyUp})
+	m = settle(m, cmd)
+	if !strings.Contains(m.infoBox, "ID: valkey.deploy") {
+		t.Errorf("up: %q", m.infoBox)
+	}
+	want := []string{"valkey.deploy", "platform_postgres", "valkey.deploy"}
+	if got := f.infoCalls(); !reflect.DeepEqual(got, want) {
+		t.Errorf("calls = %v, want %v", got, want)
+	}
+}
+
+func TestInfoHoldingTheKeyEndsOnTheLastContainerAndDropsStaleAnswers(t *testing.T) {
+	f := &fakeDetails{}
+	m := primed(t, f, containerInfoTab)
+	var all [][]tea.Msg
+	for i := 0; i < 2; i++ { // valkey -> postgres -> buildkit
+		var cmd tea.Cmd
+		m, cmd = upd(m, tea.KeyMsg{Type: tea.KeyDown})
+		all = append(all, answers(cmd))
+	}
+	if selectedName(m) != "buildkit" || len(all[0]) != 1 || len(all[1]) != 1 {
+		t.Fatalf("selected=%s answers=%v", selectedName(m), all)
+	}
+	// the answer of the last row arrives first, the stale one after it
+	m, _ = upd(m, all[1][0])
+	m, _ = upd(m, all[0][0])
+	if !strings.Contains(m.infoBox, "ID: buildkit") || strings.Contains(m.infoBox, "platform") {
+		t.Errorf("stale answer replaced the final content: %q", m.infoBox)
+	}
+	// the other order too
+	m2 := primed(t, f, containerInfoTab)
+	all = nil
+	for i := 0; i < 2; i++ {
+		var cmd tea.Cmd
+		m2, cmd = upd(m2, tea.KeyMsg{Type: tea.KeyDown})
+		all = append(all, answers(cmd))
+	}
+	m2, _ = upd(m2, all[0][0])
+	m2, _ = upd(m2, all[1][0])
+	if !strings.Contains(m2.infoBox, "ID: buildkit") {
+		t.Errorf("in-order answers: %q", m2.infoBox)
+	}
+}
+
+func TestInfoIdenticalListRefreshDoesNotCallTheCLI(t *testing.T) {
+	f := &fakeDetails{}
+	m := primed(t, f, containerInfoTab)
+	calls := len(f.infoCalls())
+	for i := 0; i < 3; i++ {
+		var cmd tea.Cmd
+		m, cmd = upd(m, listMsg{gen: m.listGen, containers: sampleContainers()})
+		if got := answers(cmd); len(got) != 0 {
+			t.Fatalf("identical list spawned %d answers", len(got))
+		}
+	}
+	if len(f.infoCalls()) != calls {
+		t.Errorf("calls %d -> %d", calls, len(f.infoCalls()))
+	}
+}
+
+func TestInfoReloadsOnceWhenSelectedStartedAtOrStateChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(c *container.Container)
+	}{
+		{"StartedAt", func(c *container.Container) { c.StartedAt = "2026-02-02T00:00:00Z" }},
+		{"State", func(c *container.Container) { c.State = "stopped" }},
+	} {
+		f := &fakeDetails{}
+		m := primed(t, f, containerInfoTab)
+		list := sampleContainers()
+		for i := range list {
+			if list[i].ID == "valkey.deploy" {
+				tc.change(&list[i])
+			}
+		}
+		m, cmd := upd(m, listMsg{gen: m.listGen, containers: list})
+		m = settle(m, cmd)
+		if got := f.infoCalls(); len(got) != 2 || got[1] != "valkey.deploy" {
+			t.Fatalf("%s: calls = %v", tc.name, got)
+		}
+		// the same changed list again: nothing more
+		m, cmd = upd(m, listMsg{gen: m.listGen, containers: list})
+		settle(m, cmd)
+		if len(f.infoCalls()) != 2 {
+			t.Errorf("%s: second identical list called again: %v", tc.name, f.infoCalls())
+		}
+	}
+}
+
+func TestInfoIgnoresChangesOfOtherContainers(t *testing.T) {
+	f := &fakeDetails{}
+	m := primed(t, f, containerInfoTab)
+	list := sampleContainers()
+	for i := range list {
+		if list[i].ID == "buildkit" {
+			list[i].State, list[i].StartedAt = "stopped", "later"
+		}
+	}
+	m, cmd := upd(m, listMsg{gen: m.listGen, containers: list})
+	settle(m, cmd)
+	if len(f.infoCalls()) != 1 {
+		t.Errorf("calls = %v", f.infoCalls())
+	}
+}
+
+func TestInfoOnProjectHeaderShowsNoContainerSelectedAndCallsNothing(t *testing.T) {
+	f := &fakeDetails{}
+	m := primed(t, f, containerInfoTab)
+	m, cmd := upd(m, spaceKey()) // collapses "deploy": the cursor lands on its header
+	if _, ok := m.selectedContainer(); ok {
+		t.Fatal("test needs the cursor on a header")
+	}
+	if got := answers(cmd); len(got) != 0 {
+		t.Errorf("a header must not load anything: %v", got)
+	}
+	if m.infoBox != "No container selected" || len(f.infoCalls()) != 1 {
+		t.Errorf("info=%q calls=%v", m.infoBox, f.infoCalls())
+	}
+	// expanding again selects a container and loads it
+	m, cmd = upd(m, spaceKey())
+	m = settle(m, cmd)
+	if !strings.Contains(m.infoBox, "ID: valkey.deploy") {
+		t.Errorf("after expanding: %q", m.infoBox)
+	}
+}
+
+func TestInfoWhenSelectedContainerDisappearsLoadsTheNewSelection(t *testing.T) {
+	f := &fakeDetails{}
+	m := primed(t, f, containerInfoTab)
+	var list []container.Container
+	for _, c := range sampleContainers() {
+		if c.ID != "valkey.deploy" {
+			list = append(list, c)
+		}
+	}
+	m, cmd := upd(m, listMsg{gen: m.listGen, containers: list})
+	sel, ok := m.selectedContainer()
+	if !ok {
+		t.Fatal("a container must be selected")
+	}
+	m = settle(m, cmd)
+	if !strings.Contains(m.infoBox, "ID: "+sel.ID) || sel.ID == "valkey.deploy" {
+		t.Errorf("selected=%s info=%q", sel.ID, m.infoBox)
+	}
+	// every container gone: the message replaces the old content, no call
+	calls := len(f.infoCalls())
+	m, cmd = upd(m, listMsg{gen: m.listGen, containers: nil})
+	settle(m, cmd)
+	if m.infoBox != "No container selected" || len(f.infoCalls()) != calls {
+		t.Errorf("empty list: info=%q calls=%d->%d", m.infoBox, calls, len(f.infoCalls()))
+	}
+}
+
+func TestInfoEnterAndClickLoadThroughACommand(t *testing.T) {
+	f := &fakeDetails{}
+	m := primed(t, f, containerInfoTab)
+	m = selectNamed(m, "buildkit")
+	e, cmd := upd(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if len(f.infoCalls()) != 1 {
+		t.Fatal("enter must not call the CLI inside Update")
+	}
+	e = settle(e, cmd)
+	if e.focus != paneInfo || !strings.Contains(e.infoBox, "ID: buildkit") {
+		t.Errorf("enter: focus=%d info=%q", e.focus, e.infoBox)
+	}
+	// enter on the details pane reloads the same container
+	n := len(f.infoCalls())
+	e, cmd = upd(e, tea.KeyMsg{Type: tea.KeyEnter})
+	e = settle(e, cmd)
+	if len(f.infoCalls()) != n+1 {
+		t.Errorf("enter in details must reload: %d -> %d", n, len(f.infoCalls()))
+	}
+	c := primed(t, &fakeDetails{}, containerInfoTab)
+	g := &fakeDetails{}
+	c.getContainer = g.details
+	c, cmd = upd(c, click(5, yOf(t, c, "billing-api")))
+	c = settle(c, cmd)
+	if c.focus != paneInfo || !strings.Contains(c.infoBox, "ID: billing-api.deploy") || len(g.infoCalls()) != 1 {
+		t.Errorf("click: focus=%d info=%q calls=%v", c.focus, c.infoBox, g.infoCalls())
+	}
+}
+
+func TestInfoTabSwitchAwayAndBackReloads(t *testing.T) {
+	f := &fakeDetails{}
+	m := primed(t, f, containerInfoTab)
+	m.focusPane(paneInfo)
+	m, cmd := upd(m, key("]")) // Logs
+	if got := answers(cmd); len(got) != 0 || m.containerTab != containerLogsTab {
+		t.Fatalf("logs tab must not load info: tab=%s answers=%d", m.containerTab, len(got))
+	}
+	m, cmd = upd(m, key("[")) // Info again
+	m = settle(m, cmd)
+	if len(f.infoCalls()) != 2 || !strings.Contains(m.infoBox, "ID: valkey.deploy") {
+		t.Errorf("calls=%v info=%q", f.infoCalls(), m.infoBox)
+	}
+}
+
+func TestInfoErrorAnswerIsShown(t *testing.T) {
+	f := &fakeDetails{fail: map[string]error{"platform_postgres": errors.New("boom")}}
+	m := primed(t, f, containerInfoTab)
+	m, cmd := upd(m, tea.KeyMsg{Type: tea.KeyDown})
+	m = settle(m, cmd)
+	if m.infoBox != "Error inspecting container platform_postgres: boom" {
+		t.Errorf("info = %q", m.infoBox)
+	}
+}
+
+func TestInfoActionMessagesSurviveUntilTheStateChanges(t *testing.T) {
+	f := &fakeDetails{}
+	m := primed(t, f, containerInfoTab)
+	m, cmd := upd(m, key("r"))
+	if m.infoBox != "Running restart on valkey.deploy..." {
+		t.Fatalf("info = %q", m.infoBox)
+	}
+	m, _ = upd(m, actionDoneMsg{label: "restart", id: "valkey.deploy"})
+	if m.infoBox != "Container valkey.deploy: restart done" {
+		t.Fatalf("info = %q", m.infoBox)
+	}
+	_ = cmd
+	// the fresh list still has the same run: the message stays
+	m, c2 := upd(m, listMsg{gen: m.listGen, containers: sampleContainers()})
+	m = settle(m, c2)
+	if m.infoBox != "Container valkey.deploy: restart done" || len(f.infoCalls()) != 1 {
+		t.Errorf("info=%q calls=%v", m.infoBox, f.infoCalls())
+	}
+	// the container really restarted: the real details replace the message
+	list := sampleContainers()
+	for i := range list {
+		if list[i].ID == "valkey.deploy" {
+			list[i].StartedAt = "new-run"
+		}
+	}
+	m, c2 = upd(m, listMsg{gen: m.listGen, containers: list})
+	m = settle(m, c2)
+	if !strings.Contains(m.infoBox, "ID: valkey.deploy") || len(f.infoCalls()) != 2 {
+		t.Errorf("info=%q calls=%v", m.infoBox, f.infoCalls())
+	}
+	// a failure that leaves the state alone stays
+	m, _ = upd(m, actionDoneMsg{label: "stop", id: "valkey.deploy", err: errors.New("nope")})
+	m, c2 = upd(m, listMsg{gen: m.listGen, containers: list})
+	m = settle(m, c2)
+	if !strings.Contains(m.infoBox, "Failed to stop valkey.deploy: nope") {
+		t.Errorf("failure message lost: %q", m.infoBox)
+	}
+}
+
+func TestDetailsNotLoadedForImagesOrVolumes(t *testing.T) {
+	f := &fakeDetails{}
+	m := primed(t, f, containerInfoTab)
+	m.imageNotice("image text")
+	m, cmd := upd(m, tea.KeyMsg{Type: tea.KeyDown})
+	if got := answers(cmd); len(got) != 0 || m.infoBox != "image text" {
+		t.Errorf("images details must be untouched: info=%q answers=%d", m.infoBox, len(got))
+	}
+}
+
+// --- Config tab ---
+
+func TestContainerTabsIncludeConfigLast(t *testing.T) {
+	if got := strings.Join(containerTabs, ","); got != "Info,Logs,Stats,Config" {
+		t.Fatalf("tabs = %s", got)
+	}
+	m := newTestModel()
+	if !strings.Contains(ansi.Strip(m.View()), "Config") {
+		t.Error("the tab bar must show Config")
+	}
+	for _, dir := range []int{1, -1} {
+		m := newTestModel()
+		var seen []string
+		for i := 0; i < 5; i++ {
+			m.cycleTab(dir)
+			seen = append(seen, m.containerTab)
+		}
+		want := "Logs,Stats,Config,Info,Logs"
+		if dir < 0 {
+			want = "Config,Stats,Logs,Info,Config"
+		}
+		if strings.Join(seen, ",") != want {
+			t.Errorf("dir %d: %v, want %s", dir, seen, want)
+		}
+	}
+}
+
+func TestConfigTabKeysCycleFourTabsFromEveryPane(t *testing.T) {
+	f := &fakeDetails{}
+	m := primed(t, f, containerInfoTab)
+	var seen []string
+	for i := 0; i < 4; i++ { // pane 1: right
+		m, _ = upd(m, tea.KeyMsg{Type: tea.KeyRight})
+		seen = append(seen, m.containerTab)
+	}
+	if strings.Join(seen, ",") != "Logs,Stats,Config,Info" {
+		t.Errorf("right from pane 1: %v", seen)
+	}
+	m.focusPane(paneInfo)
+	seen = nil
+	for _, k := range []string{"[", "[", "[", "[", "]"} {
+		m, _ = upd(m, key(k))
+		seen = append(seen, m.containerTab)
+	}
+	if strings.Join(seen, ",") != "Config,Stats,Logs,Info,Logs" {
+		t.Errorf("brackets in pane 3: %v", seen)
+	}
+	m, _ = upd(m, tea.KeyMsg{Type: tea.KeyLeft})
+	m, _ = upd(m, tea.KeyMsg{Type: tea.KeyLeft})
+	if m.containerTab != containerConfigTab {
+		t.Errorf("left twice from Logs = %s", m.containerTab)
+	}
+}
+
+func configModel(t *testing.T, f *fakeDetails, w, h int) model {
+	t.Helper()
+	m := detailsModel(f)
+	m.containerTab = containerConfigTab
+	next, cmd := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+	m = settle(next.(model), cmd)
+	return m
+}
+
+func TestConfigShowsFormattedJSONOfTheSelection(t *testing.T) {
+	f := &fakeDetails{}
+	m := configModel(t, f, 120, 40)
+	out := ansi.Strip(m.View())
+	for _, want := range []string{`"id": "valkey.deploy"`, `"on": true`, `"none": null`, `"ratio": -1.5`, `"empty": []`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("config lacks %q:\n%s", want, out)
+		}
+	}
+	if got := f.cfgCalls(); len(got) != 1 || got[0] != "valkey.deploy" {
+		t.Errorf("getConfig calls = %v", got)
+	}
+	if len(f.infoCalls()) != 0 {
+		t.Errorf("Info must not load on the Config tab: %v", f.infoCalls())
+	}
+}
+
+func TestConfigIsSyntaxColored(t *testing.T) {
+	withANSI256(t)
+	f := &fakeDetails{}
+	m := configModel(t, f, 120, 40)
+	out := m.View()
+	sty := func(c string, s string) string { return lipgloss.NewStyle().Foreground(lipgloss.Color(c)).Render(s) }
+	for _, want := range []string{sty("75", `"id"`), sty("114", `"valkey.deploy"`), sty("203", "true"), sty("203", "null"), sty("180", "-1.5")} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing colored token %q", want)
+		}
+	}
+}
+
+func TestConfigWrapsLongLinesKeepingEveryCharacterAndColor(t *testing.T) {
+	withANSI256(t)
+	f := &fakeDetails{}
+	m := configModel(t, f, 80, 24)
+	out := m.View()
+	if n := strings.Count(ansi.Strip(out), "Z"); n != longEnv {
+		t.Errorf("Z count = %d, want %d", n, longEnv)
+	}
+	w := m.cfgViewport.Width
+	full := lipgloss.NewStyle().Foreground(lipgloss.Color("114")).Render(strings.Repeat("Z", w))
+	if !strings.Contains(out, full) {
+		t.Error("continuation rows must keep the string color")
+	}
+	for _, line := range strings.Split(ansi.Strip(out), "\n") {
+		if lipgloss.Width(line) != 80 {
+			t.Fatalf("line width %d: %q", lipgloss.Width(line), line)
+		}
+	}
+}
+
+func wrappedRows(text string, w int) int {
+	n := 0
+	for _, l := range strings.Split(text, "\n") {
+		n += max(1, (len([]rune(l))+w-1)/w)
+	}
+	return n
+}
+
+func TestConfigScrollbarThumbReflectsWrappedRows(t *testing.T) {
+	f := &fakeDetails{}
+	m := configModel(t, f, 80, 24)
+	w, h := m.cfgViewport.Width, m.cfgViewport.Height
+	total := wrappedRows(fakeConfigText("valkey.deploy", 40), w)
+	if got := m.cfgViewport.TotalLineCount(); got != total {
+		t.Fatalf("total rows = %d, want %d", got, total)
+	}
+	thumb := strings.Count(ansi.Strip(m.View()), "█")
+	if want := max(1, h*h/total); thumb != want {
+		t.Errorf("thumb = %d rows, want %d (total %d, height %d)", thumb, want, total, h)
+	}
+}
+
+func TestConfigScrollKeysAndWheel(t *testing.T) {
+	f := &fakeDetails{}
+	m := configModel(t, f, 80, 24)
+	m.focusPane(paneInfo)
+	if m.cfgViewport.YOffset != 0 {
+		t.Fatal("must start at the top")
+	}
+	m, _ = upd(m, tea.KeyMsg{Type: tea.KeyDown})
+	if m.cfgViewport.YOffset != 1 {
+		t.Errorf("down: %d", m.cfgViewport.YOffset)
+	}
+	m, _ = upd(m, tea.KeyMsg{Type: tea.KeyUp})
+	if m.cfgViewport.YOffset != 0 {
+		t.Errorf("up: %d", m.cfgViewport.YOffset)
+	}
+	m, _ = upd(m, tea.KeyMsg{Type: tea.KeyPgDown})
+	if m.cfgViewport.YOffset != m.cfgViewport.Height {
+		t.Errorf("pgdown: %d", m.cfgViewport.YOffset)
+	}
+	m, _ = upd(m, tea.KeyMsg{Type: tea.KeyPgUp})
+	if m.cfgViewport.YOffset != 0 {
+		t.Errorf("pgup: %d", m.cfgViewport.YOffset)
+	}
+	m, _ = upd(m, tea.KeyMsg{Type: tea.KeyEnd})
+	if !m.cfgViewport.AtBottom() {
+		t.Errorf("end: %d", m.cfgViewport.YOffset)
+	}
+	m, _ = upd(m, tea.KeyMsg{Type: tea.KeyHome})
+	if m.cfgViewport.YOffset != 0 {
+		t.Errorf("home: %d", m.cfgViewport.YOffset)
+	}
+	leftW, _, _, _ := m.layout()
+	wheel := func(b tea.MouseButton) tea.MouseMsg {
+		return tea.MouseMsg{X: leftW + 5, Y: 5, Button: b, Action: tea.MouseActionPress}
+	}
+	m, _ = upd(m, wheel(tea.MouseButtonWheelDown))
+	if m.cfgViewport.YOffset == 0 {
+		t.Error("wheel down over pane 3 must scroll")
+	}
+	m, _ = upd(m, wheel(tea.MouseButtonWheelUp))
+	if m.cfgViewport.YOffset != 0 {
+		t.Errorf("wheel up: %d", m.cfgViewport.YOffset)
+	}
+	// the wheel over another pane does not scroll the config
+	m, _ = upd(m, tea.MouseMsg{X: 3, Y: 3, Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress})
+	if m.cfgViewport.YOffset != 0 {
+		t.Error("wheel over pane 1 must not scroll the config")
+	}
+}
+
+func TestConfigGoesToTopOnContainerChangeAndKeepsOffsetOnRefresh(t *testing.T) {
+	f := &fakeDetails{}
+	m := configModel(t, f, 80, 24)
+	m.focusPane(paneInfo)
+	for i := 0; i < 6; i++ {
+		m, _ = upd(m, tea.KeyMsg{Type: tea.KeyDown})
+	}
+	if m.cfgViewport.YOffset != 6 {
+		t.Fatalf("offset = %d", m.cfgViewport.YOffset)
+	}
+	// same container, new run: reload keeps the offset
+	list := sampleContainers()
+	for i := range list {
+		if list[i].ID == "valkey.deploy" {
+			list[i].StartedAt = "new-run"
+		}
+	}
+	m, cmd := upd(m, listMsg{gen: m.listGen, containers: list})
+	m = settle(m, cmd)
+	if m.cfgViewport.YOffset != 6 || len(f.cfgCalls()) != 2 {
+		t.Errorf("refresh: offset=%d calls=%v", m.cfgViewport.YOffset, f.cfgCalls())
+	}
+	// another container: top
+	m.focusPane(paneContainers)
+	m, cmd = upd(m, tea.KeyMsg{Type: tea.KeyDown})
+	m = settle(m, cmd)
+	if m.cfgViewport.YOffset != 0 || !strings.Contains(ansi.Strip(m.View()), `"id": "platform_postgres"`) {
+		t.Errorf("container change: offset=%d", m.cfgViewport.YOffset)
+	}
+}
+
+func TestConfigViewKeepsTerminalSize(t *testing.T) {
+	for _, size := range [][2]int{{40, 10}, {80, 24}, {120, 40}, {200, 60}} {
+		for _, p := range []pane{paneContainers, paneInfo} {
+			f := &fakeDetails{}
+			m := configModel(t, f, size[0], size[1])
+			m.focusPane(p)
+			out := m.View()
+			if lipgloss.Width(out) != size[0] || lipgloss.Height(out) != size[1] {
+				t.Errorf("%v focus %d: %dx%d", size, p, lipgloss.Width(out), lipgloss.Height(out))
+			}
+			// at 40 columns the pre-existing tab bar wraps over the whole pane
+			if size[0] >= 80 && !strings.Contains(out, "█") {
+				t.Errorf("%v: no scrollbar thumb", size)
+			}
+		}
+	}
+}
+
+func TestConfigLoadingEmptyAndErrorStates(t *testing.T) {
+	f := &fakeDetails{}
+	m := detailsModel(f)
+	m.containerTab = containerConfigTab
+	next, cmd := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = next.(model)
+	out := ansi.Strip(m.View())
+	if !strings.Contains(out, "Loading config...") || strings.Contains(out, "█") {
+		t.Errorf("loading state:\n%s", out)
+	}
+	if lipgloss.Height(m.View()) != 24 {
+		t.Error("loading view size")
+	}
+	_ = cmd
+
+	// no container: message, no scrollbar, no call
+	e := newTestModel()
+	e.getConfig = f.config
+	e.containerTab = containerConfigTab
+	e, c := upd(e, tea.KeyMsg{Type: tea.KeyDown})
+	settle(e, c)
+	eo := ansi.Strip(e.View())
+	if !strings.Contains(eo, "No container selected") || strings.Contains(eo, "█") || len(f.cfgCalls()) != 0 {
+		t.Errorf("empty state:\n%s calls=%v", eo, f.cfgCalls())
+	}
+
+	// error
+	g := &fakeDetails{fail: map[string]error{"cfg:valkey.deploy": errors.New("boom")}}
+	m = configModel(t, g, 80, 24)
+	eo = ansi.Strip(m.View())
+	if !strings.Contains(eo, "Error inspecting container valkey.deploy:") || !strings.Contains(eo, "boom") || strings.Contains(eo, "█") {
+		t.Errorf("error state:\n%s", eo)
+	}
+	if lipgloss.Height(m.View()) != 24 || lipgloss.Width(m.View()) != 80 {
+		t.Error("error view size")
+	}
+}
+
+func TestConfigOnHeaderShowsNoContainerSelected(t *testing.T) {
+	f := &fakeDetails{}
+	m := configModel(t, f, 80, 24)
+	m, cmd := upd(m, spaceKey())
+	settle(m, cmd)
+	if out := ansi.Strip(m.View()); !strings.Contains(out, "No container selected") || strings.Contains(out, `"id"`) || len(f.cfgCalls()) != 1 {
+		t.Errorf("header: calls=%v\n%s", f.cfgCalls(), out)
+	}
+}
+
+func TestConfigStaleAnswersAreDropped(t *testing.T) {
+	f := &fakeDetails{}
+	m := configModel(t, f, 120, 40)
+	var all [][]tea.Msg
+	for i := 0; i < 2; i++ {
+		var cmd tea.Cmd
+		m, cmd = upd(m, tea.KeyMsg{Type: tea.KeyDown})
+		all = append(all, answers(cmd))
+	}
+	m, _ = upd(m, all[1][0])
+	m, _ = upd(m, all[0][0])
+	if out := ansi.Strip(m.View()); !strings.Contains(out, `"id": "buildkit"`) || strings.Contains(out, "platform") {
+		t.Errorf("stale config shown:\n%s", out)
+	}
+}
+
+func TestConfigIsOnlyLoadedWhileItsTabIsVisible(t *testing.T) {
+	f := &fakeDetails{}
+	m := primed(t, f, containerInfoTab)
+	m.focusPane(paneInfo)
+	for _, tab := range []string{containerLogsTab, containerStatsTab} {
+		m.containerTab = tab
+		for i := 0; i < 2; i++ {
+			var cmd tea.Cmd
+			m, cmd = upd(m, tea.KeyMsg{Type: tea.KeyEnter})
+			settle(m, cmd)
+		}
+	}
+	m.focusPane(paneContainers)
+	m.containerTab = containerInfoTab
+	m, cmd := upd(m, tea.KeyMsg{Type: tea.KeyDown})
+	settle(m, cmd)
+	if len(f.cfgCalls()) != 0 {
+		t.Fatalf("config loaded while hidden: %v", f.cfgCalls())
+	}
+	m.focusPane(paneInfo)
+	m, cmd = upd(m, key("["))
+	m = settle(m, cmd)
+	if m.containerTab != containerConfigTab || len(f.cfgCalls()) != 1 {
+		t.Errorf("tab=%s calls=%v", m.containerTab, f.cfgCalls())
+	}
+}
+
+func TestConfigNeverRunsTheRealCLIWhenNotInjected(t *testing.T) {
+	m := detailsModel(&fakeDetails{})
+	m.getConfig, m.getContainer = nil, nil
+	for _, tab := range []string{containerConfigTab, containerInfoTab} {
+		m.containerTab = tab
+		_, cmd := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+		if cmd != nil {
+			t.Errorf("%s: no injected fetcher must mean no command", tab)
+		}
+	}
+}
+
+// --- colorizeJSONLine ---
+
+func TestColorizeJSONLineNeverChangesTheVisibleText(t *testing.T) {
+	withANSI256(t)
+	lines := []string{
+		`[`, `]`, `{`, `}`, `  },`, `  ],`, `{}`, `[]`, `  "a": {},`, `  "a": [],`, ``, `    `,
+		`  "key": "value",`,
+		`  "key": "value"`,
+		`    "with \"quote\"": "x\"y: z, {w}",`,
+		`    "colon: inside": "v: a:b",`,
+		`    "esc\\": "ends with backslash\\",`,
+		`    "n": 12,`, `    "n": -12,`, `    "n": 0.5,`, `    "n": -1.5e+10,`, `    "n": 3E-2`,
+		`    "t": true,`, `    "f": false,`, `    "z": null`,
+		`      "plain string element",`,
+		`      42,`,
+		`  "unicode ñ ✓": "ü 日本語",`,
+		`  "unterminated: "abc`,
+		`  garbage ?? here`,
+	}
+	for _, l := range lines {
+		if got := ansi.Strip(colorizeJSONLine(l)); got != l {
+			t.Errorf("visible text changed: %q -> %q", l, got)
+		}
+	}
+}
+
+func TestColorizeJSONLineStylesKeysStringsNumbersLiteralsAndPunctuation(t *testing.T) {
+	withANSI256(t)
+	sty := func(c, s string) string { return lipgloss.NewStyle().Foreground(lipgloss.Color(c)).Render(s) }
+	key, str, num, lit, punct := "75", "114", "180", "203", "240"
+	cases := []struct {
+		line string
+		want []string
+	}{
+		{`  "k": "v",`, []string{sty(key, `"k"`), sty(punct, ":"), sty(str, `"v"`), sty(punct, ",")}},
+		{`  "a\"b: c": "x\"y: z"`, []string{sty(key, `"a\"b: c"`), sty(str, `"x\"y: z"`)}},
+		{`  "n": -1.5e+3,`, []string{sty(key, `"n"`), sty(num, "-1.5e+3"), sty(punct, ",")}},
+		{`  "n": 7`, []string{sty(num, "7")}},
+		{`  "t": true,`, []string{sty(lit, "true")}},
+		{`  "t": false`, []string{sty(lit, "false")}},
+		{`  "t": null`, []string{sty(lit, "null")}},
+		{`  "m": [`, []string{sty(key, `"m"`), sty(punct, "[")}},
+		{`  },`, []string{sty(punct, "}"), sty(punct, ",")}},
+		{`    "elem",`, []string{sty(str, `"elem"`)}},
+		{`  "e": {}`, []string{sty(punct, "{"), sty(punct, "}")}},
+	}
+	for _, c := range cases {
+		got := colorizeJSONLine(c.line)
+		for _, w := range c.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%q: missing %q in %q", c.line, w, got)
+			}
+		}
+	}
+	if strings.Contains(colorizeJSONLine(`  "k": "v"`), sty(key, `"v"`)) {
+		t.Error("a string value must not use the key color")
+	}
+	if !strings.HasPrefix(colorizeJSONLine(`    "k": 1`), "    ") {
+		t.Error("indentation must stay unstyled and in place")
+	}
+	if len(map[string]bool{key: true, str: true, num: true, lit: true, punct: true}) != 5 {
+		t.Fatal("colors must be distinct")
+	}
+}
+
+// --- menu ---
+
+func TestMenuMentionsConfigWhereContainerTabsAreListed(t *testing.T) {
+	ms := menuModels(t)
+	for _, tc := range []struct{ model, section string }{{"containers", "Containers"}, {"details-cont", "Details"}} {
+		n := 0
+		for _, it := range buildMenuItems(ms[tc.model], "") {
+			if !it.header && it.cmd.section == tc.section && strings.Contains(it.cmd.desc, "tab (Info / Logs / Stats") {
+				n++
+				if !strings.Contains(it.cmd.desc, "Info / Logs / Stats / Config") {
+					t.Errorf("%s %q must mention Config", tc.model, it.cmd.desc)
+				}
+			}
+		}
+		if n == 0 {
+			t.Errorf("%s lists no tab rows", tc.model)
+		}
+	}
+	for _, c := range commands {
+		if strings.Contains(c.desc, "Info / Logs / Stats") && !strings.Contains(c.desc, "Config") {
+			t.Errorf("%q forgets Config", c.desc)
+		}
+	}
+}
+
+func TestMenuListsConfigScrollOnlyOnTheConfigTab(t *testing.T) {
+	has := func(m model, text string) bool {
+		for _, it := range buildMenuItems(m, "") {
+			if !it.header && it.cmd.section == "Details" && strings.Contains(it.cmd.desc, text) {
+				return true
+			}
+		}
+		return false
+	}
+	ms := menuModels(t)
+	cfg := ms["details-cont"]
+	cfg.containerTab = containerConfigTab
+	if !has(cfg, "Scroll the config") || has(cfg, "Scroll the logs") {
+		t.Error("config tab: scroll row for the config only")
+	}
+	logs := ms["details-cont"]
+	logs.containerTab = containerLogsTab
+	if has(logs, "Scroll the config") || !has(logs, "Scroll the logs") {
+		t.Error("logs tab: scroll row for the logs only")
+	}
+	info := ms["details-cont"]
+	if has(info, "Scroll the config") {
+		t.Error("info tab must not list config scrolling")
+	}
+	for _, c := range commands {
+		if strings.Contains(c.desc, "Scroll the config") && c.executable() {
+			t.Error("the scroll row is informational")
+		}
+	}
+}
+
+func TestMenuEnterOnPreviousTabReachesConfigAndLoadsIt(t *testing.T) {
+	f := &fakeDetails{}
+	m := primed(t, f, containerInfoTab)
+	m.focusPane(paneInfo)
+	m = openMenu(t, m)
+	m = goTo(t, m, "←", "Previous tab")
+	next, cmd := m.Update(kt(tea.KeyEnter))
+	m = settle(next.(model), cmd)
+	if m.containerTab != containerConfigTab || m.menu != nil || len(f.cfgCalls()) != 1 {
+		t.Errorf("tab=%s menu=%v calls=%v", m.containerTab, m.menu != nil, f.cfgCalls())
 	}
 }

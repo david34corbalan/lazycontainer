@@ -53,3 +53,57 @@ func TestParseListWithoutMountsFieldKeepsOtherFields(t *testing.T) {
 		t.Errorf("container = %+v", c)
 	}
 }
+
+func TestFormatJSONNormalizesEmptyContainers(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"empty array with blank lines", "[\n\n]", "[]"},
+		{"empty object with spaces", "{  }", "{}"},
+		{"empty inside object", `{"a":[ ],"b":{ },"c":1}`, "{\n  \"a\": [],\n  \"b\": {},\n  \"c\": 1\n}"},
+		{"cli style array with one element", "[\n  {\n    \"id\": \"web\",\n    \"mounts\": [\n\n    ]\n  }\n]\n", "[\n  {\n    \"id\": \"web\",\n    \"mounts\": []\n  }\n]"},
+	}
+	for _, c := range cases {
+		got, err := FormatJSON([]byte(c.in))
+		if err != nil || got != c.want {
+			t.Errorf("%s: got %q err=%v, want %q", c.name, got, err, c.want)
+		}
+	}
+}
+
+func TestFormatJSONKeepsKeyOrderValuesAndUnicode(t *testing.T) {
+	in := `{"zeta":1,"alpha":{"y":true,"b":null,"m":[3,2,1]},"k":"ñ ✓ \u00e9 \"q\" <&>"}`
+	want := "{\n  \"zeta\": 1,\n  \"alpha\": {\n    \"y\": true,\n    \"b\": null,\n    \"m\": [\n      3,\n      2,\n      1\n    ]\n  },\n  \"k\": \"ñ ✓ \\u00e9 \\\"q\\\" <&>\"\n}"
+	got, err := FormatJSON([]byte(in))
+	if err != nil || got != want {
+		t.Errorf("got:\n%s\nerr=%v\nwant:\n%s", got, err, want)
+	}
+}
+
+func TestFormatJSONRejectsInvalidInput(t *testing.T) {
+	for _, in := range []string{"", "   ", "not json", `{"a":`, `[1,2`, `{"a":1}}`} {
+		got, err := FormatJSON([]byte(in))
+		if err == nil || got != "" {
+			t.Errorf("%q: got %q err=%v, want an error and no text", in, got, err)
+		}
+	}
+}
+
+func TestFormatJSONIsIdempotent(t *testing.T) {
+	in := "[\n\n{\"b\":[],\"a\":{\"x\":[1,{}]}}\n]"
+	once, err := FormatJSON([]byte(in))
+	if err != nil || once == "" {
+		t.Fatalf("once: %q %v", once, err)
+	}
+	twice, err := FormatJSON([]byte(once))
+	if err != nil || twice != once {
+		t.Errorf("not idempotent:\n%s\n---\n%s", once, twice)
+	}
+}
+
+func TestGetConfigRejectsUnsafeIDsWithoutRunningTheCLI(t *testing.T) {
+	for _, id := range []string{"", "-a", "--all"} {
+		out, err := GetConfig(id)
+		if err == nil || out != "" {
+			t.Errorf("GetConfig(%q) = %q, %v; want an error", id, out, err)
+		}
+	}
+}

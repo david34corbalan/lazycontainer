@@ -70,6 +70,7 @@ type model struct {
 	// CLI side effects, replaceable in tests. A nil getContainer/getImage
 	// uses the real package; a nil deleteImage/listImages never runs anything.
 	getContainer func(id string) (container.ContainerDetails, error)
+	getConfig    func(id string) (string, error) // full `container inspect` JSON, formatted
 	getImage     func(reference string) (image.ImageDetails, error)
 	listImages   func() ([]image.Image, error)
 	deleteImage  func(reference string) error
@@ -93,6 +94,19 @@ type model struct {
 	volConfirm    *volConfirmState // volume deletion waiting for y/n; owns the keyboard like confirm
 
 	infoBox string
+
+	// live details (Info and Config tabs): syncDetails compares detailsKey
+	// with what the screen needs and starts one async load when they differ;
+	// detailsGen drops the answers of replaced requests.
+	detailsKey  detailsKey
+	detailsGen  int
+	cfgViewport viewport.Model
+	cfgID       string   // container the config content (or error) belongs to
+	cfgErr      string   // error of the last config load, "" when it worked
+	cfgLines    []string // formatted JSON, one raw line each
+	cfgRows     []string // wrapped and colored rows the viewport scrolls over
+	cfgStarts   []int    // first row of each raw line (one extra entry ends the list)
+	cfgWrapW    int      // width cfgRows were wrapped for
 
 	containerTab string
 	logsViewport viewport.Model
@@ -657,7 +671,7 @@ func (m *model) focusPane(p pane) tea.Cmd {
 	return nil
 }
 
-var containerTabs = []string{containerInfoTab, containerLogsTab, containerStatsTab}
+var containerTabs = []string{containerInfoTab, containerLogsTab, containerStatsTab, containerConfigTab}
 
 // openContainerTab loads the current tab of the selected container.
 func (m *model) openContainerTab() tea.Cmd {
@@ -667,7 +681,7 @@ func (m *model) openContainerTab() tea.Cmd {
 	if m.containerTab == containerLogsTab {
 		m.stopLogs() // enter reloads: syncLogs opens a fresh stream
 	}
-	m.loadContainerTab()
+	m.detailsKey = detailsKey{} // enter reloads: syncDetails starts a fresh load
 	return nil
 }
 
@@ -683,8 +697,7 @@ func (m *model) cycleTab(dir int) tea.Cmd {
 	if m.containerTab == containerStatsTab {
 		return m.startStats()
 	}
-	m.loadContainerTab()
-	return nil
+	return nil // syncDetails loads Info and Config, syncLogs opens the logs
 }
 
 // layout returns the panel sizes derived from the terminal size.
@@ -1027,12 +1040,13 @@ func (m *model) skipHeaders(before int) {
 
 // container tab menu constants
 const (
-	containerInfoTab  = "Info"
-	containerLogsTab  = "Logs"
-	containerStatsTab = "Stats"
-	infoBoxWidth      = 60
-	infoBoxRows       = 10
-	minLeftWidth      = 30
+	containerInfoTab   = "Info"
+	containerLogsTab   = "Logs"
+	containerStatsTab  = "Stats"
+	containerConfigTab = "Config"
+	infoBoxWidth       = 60
+	infoBoxRows        = 10
+	minLeftWidth       = 30
 )
 
 // resize fits every pane to the terminal size: the two tables are stacked in
@@ -1067,6 +1081,12 @@ func (m *model) resize(width, height int) {
 	if wasAtBottom {
 		m.logsViewport.GotoBottom()
 	}
+
+	m.cfgViewport.Width = m.logsViewport.Width
+	m.cfgViewport.Height = m.logsViewport.Height
+	if m.cfgWrapW != m.cfgViewport.Width {
+		m.renderConfig() // re-wrap, keeping the same text on top
+	}
 }
 
 // tableColumns keeps titles and sizes the first column to firstWidth and the
@@ -1085,15 +1105,18 @@ func (m model) Init() tea.Cmd {
 	return listTick(m.listGen)
 }
 
-// Update runs the message handler and then reconciles the log stream with the
-// resulting state, so no handler has to remember to open or close it.
+// Update runs the message handler and then reconciles the log stream and the
+// container details with the resulting state, so no handler has to remember
+// to open, close or reload them.
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(msg)
 	nm, ok := next.(model)
 	if !ok {
 		return next, cmd
 	}
-	return nm, tea.Batch(cmd, nm.syncLogs())
+	logs := nm.syncLogs()
+	details := nm.syncDetails()
+	return nm, tea.Batch(cmd, logs, details)
 }
 
 func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -1116,6 +1139,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m, waitLogs(m.stream)
+	case detailsMsg:
+		if msg.gen != m.detailsGen || msg.key != m.detailsKey {
+			return m, nil // answer of a request that was replaced
+		}
+		m.applyDetails(msg)
+		return m, nil
 	case statsMsg:
 		if msg.gen != m.statsGen {
 			return m, nil // answer of a loop that was replaced
@@ -1161,9 +1190,14 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, cmd
 		}
-		// wheel over the logs scrolls them, whatever panel has the focus
-		if p == paneInfo && m.source == paneContainers && m.containerTab == containerLogsTab {
-			m.logsViewport, cmd = m.logsViewport.Update(msg)
+		// wheel over the logs or the config scrolls them, whatever panel has the focus
+		if p == paneInfo && m.source == paneContainers {
+			switch m.containerTab {
+			case containerLogsTab:
+				m.logsViewport, cmd = m.logsViewport.Update(msg)
+			case containerConfigTab:
+				m.cfgViewport, cmd = m.cfgViewport.Update(msg)
+			}
 		}
 		return m, cmd
 	case logCopiedMsg:
@@ -1389,6 +1423,17 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.source == paneContainers && m.containerTab == containerLogsTab {
 			m.logsViewport, cmd = m.logsViewport.Update(msg)
 		}
+		if m.source == paneContainers && m.containerTab == containerConfigTab {
+			if k, ok := msg.(tea.KeyMsg); ok && (k.Type == tea.KeyHome || k.Type == tea.KeyEnd) {
+				if k.Type == tea.KeyHome {
+					m.cfgViewport.GotoTop()
+				} else {
+					m.cfgViewport.GotoBottom()
+				}
+				break
+			}
+			m.cfgViewport, cmd = m.cfgViewport.Update(msg)
+		}
 	}
 	return m, cmd
 }
@@ -1473,37 +1518,6 @@ func (m *model) clickList(p pane, x, y int) tea.Cmd {
 	return nil
 }
 
-func (m *model) loadContainerTab() {
-	containerSelected, ok := m.selectedContainer()
-	if !ok {
-		m.infoBox = "No container selected"
-		return
-	}
-
-	if m.containerTab == containerStatsTab || m.containerTab == containerLogsTab {
-		return // stats and logs are fed by their own streams
-	}
-
-	getContainer := m.getContainer
-	if getContainer == nil {
-		getContainer = container.GetDetails
-	}
-	containerDetails, err := getContainer(containerSelected.ID)
-	if err != nil {
-		m.infoBox = fmt.Sprintf("Error inspecting container %s: %v", containerSelected.ID, err)
-		return
-	}
-
-	header := ""
-	if containerDetails.Project != "" {
-		header = fmt.Sprintf("Project: %s \nService: %s \n", containerDetails.Project, containerDetails.Service)
-	}
-	m.infoBox = header + fmt.Sprintf("ID: %s \nImage: %s \nCPU: %d \nMemory: %d \nNetworks: %s \nEnvironment: %s", containerDetails.ID, containerDetails.Image, containerDetails.CPU, containerDetails.Memory,
-		lipgloss.JoinVertical(lipgloss.Left, containerDetails.Networks...),
-		lipgloss.JoinVertical(lipgloss.Left, containerDetails.Environment...),
-	)
-}
-
 func (m *model) loadImageInfo() {
 	m.source = paneImages
 	selected, ok := m.selectedImage()
@@ -1585,6 +1599,8 @@ func (m model) View() string {
 			logs := m.logsView()
 			bar := scrollbar(m.logsViewport.Height, m.logsViewport.TotalLineCount(), m.logsViewport.YOffset)
 			content = lipgloss.JoinHorizontal(lipgloss.Top, logs, bar)
+		case containerConfigTab:
+			content = m.configView(max(1, rightWidth-6))
 		case containerStatsTab:
 			w := max(1, rightWidth-6)
 			content = lipgloss.NewStyle().MaxWidth(w).MaxHeight(max(1, m.height-3)).Render(m.statsView(w))
@@ -1804,6 +1820,8 @@ func main() {
 		follow:          container.FollowLogs,
 		copy:            defaultCopy,
 		getContainer:    container.GetDetails,
+		getConfig:       container.GetConfig,
+		cfgViewport:     viewport.New(infoBoxWidth, infoBoxRows),
 		getImage:        image.GetDetails,
 		listImages:      image.ListAll,
 		deleteImage:     image.Delete,
@@ -2846,6 +2864,9 @@ func whenDetailsOfContainer(m model) bool { return m.source == paneContainers }
 func whenDetailsOfOther(m model) bool     { return m.source != paneContainers }
 func whenLogs(m model) bool               { return m.logsActive() }
 func whenSelection(m model) bool          { return m.logSel || m.logDrag }
+func whenConfig(m model) bool {
+	return m.source == paneContainers && m.containerTab == containerConfigTab
+}
 
 // commands is the registry the keybindings menu is built from. To add a
 // shortcut: handle the key in update AND add an entry here (with its when and
@@ -2857,8 +2878,8 @@ var commands = []command{
 	{keys: keyStart, msg: runeMsg(keyStart), desc: "Start container", section: secContainers, state: stateContainerAction},
 	{keys: keyStop, msg: runeMsg(keyStop), desc: "Stop container", section: secContainers, state: stateContainerAction},
 	{keys: keyRestart, msg: runeMsg(keyRestart), desc: "Restart container", section: secContainers, state: stateContainerAction},
-	{keys: "←", msg: msgLeft, desc: "Previous tab (Info / Logs / Stats)", section: secContainers},
-	{keys: "→", msg: msgRight, desc: "Next tab (Info / Logs / Stats)", section: secContainers},
+	{keys: "←", msg: msgLeft, desc: "Previous tab (Info / Logs / Stats / Config)", section: secContainers},
+	{keys: "→", msg: msgRight, desc: "Next tab (Info / Logs / Stats / Config)", section: secContainers},
 	{keys: "↑/↓", desc: "Move selection", section: secContainers},
 	{keys: "click", desc: "Click a row to open it", section: secContainers},
 
@@ -2886,13 +2907,14 @@ var commands = []command{
 
 	// Details (pane 3)
 	{keys: "enter", msg: msgEnter, desc: "Reload the current tab", section: secDetails, when: whenDetailsOfContainer, state: stateNeedContainer},
-	{keys: "[", msg: runeMsg("["), desc: "Previous tab (Info / Logs / Stats)", section: secDetails, when: whenDetailsOfContainer},
-	{keys: "]", msg: runeMsg("]"), desc: "Next tab (Info / Logs / Stats)", section: secDetails, when: whenDetailsOfContainer},
-	{keys: "←", msg: msgLeft, desc: "Previous tab (Info / Logs / Stats)", section: secDetails, when: whenDetailsOfContainer},
-	{keys: "→", msg: msgRight, desc: "Next tab (Info / Logs / Stats)", section: secDetails, when: whenDetailsOfContainer},
+	{keys: "[", msg: runeMsg("["), desc: "Previous tab (Info / Logs / Stats / Config)", section: secDetails, when: whenDetailsOfContainer},
+	{keys: "]", msg: runeMsg("]"), desc: "Next tab (Info / Logs / Stats / Config)", section: secDetails, when: whenDetailsOfContainer},
+	{keys: "←", msg: msgLeft, desc: "Previous tab (Info / Logs / Stats / Config)", section: secDetails, when: whenDetailsOfContainer},
+	{keys: "→", msg: msgRight, desc: "Next tab (Info / Logs / Stats / Config)", section: secDetails, when: whenDetailsOfContainer},
 	{keys: "esc", msg: msgEsc, desc: "Clear the logs selection", section: secDetails, when: whenSelection},
 	{keys: "↑/↓", desc: "Scroll the logs (also the mouse wheel)", section: secDetails, when: whenLogs},
 	{keys: "drag", desc: "Select logs text and copy it", section: secDetails, when: whenLogs},
+	{keys: "↑/↓", desc: "Scroll the config (also the mouse wheel)", section: secDetails, when: whenConfig},
 	{keys: "—", desc: "Read-only: pick items in their panel", section: secDetails, when: whenDetailsOfOther},
 
 	// Global
@@ -3338,4 +3360,311 @@ func (m model) menuView() string {
 		lines = append(lines, footer)
 	}
 	return placeModal(m.width, m.height, strings.Join(lines, "\n"))
+}
+
+// --- live container details (Info and Config tabs) ---
+
+// detailsKey identifies what the details panel must show: the selected
+// container, its run (StartedAt) and state as the list polling reports them,
+// and the tab. When the key changes the content is stale.
+type detailsKey struct{ id, startedAt, state, tab string }
+
+// detailsMsg is the answer of detailsCmd: the formatted Info text or the Config
+// JSON of the container named by key. gen and key let Update drop answers of
+// requests that were replaced meanwhile.
+type detailsMsg struct {
+	gen  int
+	key  detailsKey
+	text string
+	err  error
+}
+
+// detailsActive reports whether Info or Config of a container is visible.
+func (m model) detailsActive() bool {
+	return m.source == paneContainers && (m.containerTab == containerInfoTab || m.containerTab == containerConfigTab)
+}
+
+// syncDetails makes the details panel follow the selection: when the key of
+// the selected container differs from the one last requested it starts ONE
+// async load (never a CLI call here) and invalidates older ones. Moving the
+// cursor, a restart seen by the list polling or a tab switch all end up here;
+// an identical key starts nothing. Update calls it after every message.
+func (m *model) syncDetails() tea.Cmd {
+	if !m.detailsActive() {
+		m.detailsKey = detailsKey{} // coming back reloads
+		return nil
+	}
+	c, ok := m.selectedContainer()
+	if !ok {
+		if m.detailsKey != (detailsKey{}) {
+			m.detailsKey = detailsKey{}
+			m.detailsGen++ // an answer in flight is for a container no longer selected
+		}
+		m.infoBox = "No container selected"
+		return nil
+	}
+	want := detailsKey{id: c.ID, startedAt: c.StartedAt, state: c.State, tab: m.containerTab}
+	if want == m.detailsKey {
+		return nil
+	}
+	fetch := m.fetchDetails(want)
+	if fetch == nil {
+		return nil // no CLI injected (tests): nothing to load
+	}
+	m.detailsKey = want
+	m.detailsGen++
+	return fetch
+}
+
+// fetchDetails builds the command that reads the details for key off the UI
+// goroutine. It returns nil when the needed function is not injected.
+func (m model) fetchDetails(key detailsKey) tea.Cmd {
+	gen := m.detailsGen + 1
+	if key.tab == containerConfigTab {
+		get := m.getConfig
+		if get == nil {
+			return nil
+		}
+		return func() tea.Msg {
+			text, err := get(key.id)
+			return detailsMsg{gen: gen, key: key, text: text, err: err}
+		}
+	}
+	get := m.getContainer
+	if get == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		d, err := get(key.id)
+		if err != nil {
+			return detailsMsg{gen: gen, key: key, err: err}
+		}
+		return detailsMsg{gen: gen, key: key, text: formatInfo(d)}
+	}
+}
+
+// applyDetails shows a fresh answer. The previous content stays on screen
+// until now, so a quick answer never flashes an empty panel.
+func (m *model) applyDetails(msg detailsMsg) {
+	if msg.key.tab == containerConfigTab {
+		m.applyConfig(msg.key.id, msg.text, msg.err)
+		return
+	}
+	if msg.err != nil {
+		m.infoBox = fmt.Sprintf("Error inspecting container %s: %v", msg.key.id, msg.err)
+		return
+	}
+	m.infoBox = msg.text
+}
+
+// formatInfo is the text of the Info tab.
+func formatInfo(d container.ContainerDetails) string {
+	header := ""
+	if d.Project != "" {
+		header = fmt.Sprintf("Project: %s \nService: %s \n", d.Project, d.Service)
+	}
+	return header + fmt.Sprintf("ID: %s \nImage: %s \nCPU: %d \nMemory: %d \nNetworks: %s \nEnvironment: %s", d.ID, d.Image, d.CPU, d.Memory,
+		lipgloss.JoinVertical(lipgloss.Left, d.Networks...),
+		lipgloss.JoinVertical(lipgloss.Left, d.Environment...),
+	)
+}
+
+// applyConfig stores the config of container id (or the error). The scroll
+// offset is kept when it is the same container, and goes to the top otherwise.
+func (m *model) applyConfig(id, text string, err error) {
+	same := m.cfgID == id
+	m.cfgID = id
+	if err != nil {
+		m.cfgErr = fmt.Sprintf("Error inspecting container %s: %v", id, err)
+		m.cfgLines = nil
+	} else {
+		m.cfgErr = ""
+		m.cfgLines = strings.Split(text, "\n")
+	}
+	m.cfgRows, m.cfgStarts = nil, nil
+	m.renderConfig()
+	if !same {
+		m.cfgViewport.GotoTop()
+	}
+}
+
+// renderConfig wraps and colors the config lines for the viewport width and
+// feeds the viewport. The same text stays on top when only the width changed.
+func (m *model) renderConfig() {
+	w := max(1, m.cfgViewport.Width)
+	topLine, topSub, hasTop := 0, 0, false
+	if y := m.cfgViewport.YOffset; m.cfgWrapW != w && y >= 0 && y < len(m.cfgRows) {
+		for i := 0; i+1 < len(m.cfgStarts); i++ {
+			if y < m.cfgStarts[i+1] {
+				topLine, topSub, hasTop = i, y-m.cfgStarts[i], true
+				break
+			}
+		}
+	}
+	rows := make([]string, 0, len(m.cfgLines))
+	starts := make([]int, 0, len(m.cfgLines)+1)
+	for _, l := range m.cfgLines {
+		starts = append(starts, len(rows))
+		rows = append(rows, wrapJSONLine(l, w)...)
+	}
+	starts = append(starts, len(rows))
+	m.cfgRows, m.cfgStarts, m.cfgWrapW = rows, starts, w
+	m.cfgViewport.SetContent(strings.Join(rows, "\n"))
+	if hasTop && topLine+1 < len(starts) {
+		n := starts[topLine+1] - starts[topLine]
+		m.cfgViewport.SetYOffset(starts[topLine] + min(topSub, max(0, n-1)))
+	}
+}
+
+// configView renders the Config tab: the scrolling JSON with its scrollbar, or
+// a plain message (no container, loading, error).
+func (m model) configView(width int) string {
+	h := max(1, m.cfgViewport.Height)
+	msg := func(s string) string {
+		return lipgloss.NewStyle().Width(width).MaxWidth(width).MaxHeight(h).Render(s)
+	}
+	if _, ok := m.selectedContainer(); !ok {
+		return msg("No container selected")
+	}
+	if m.cfgErr != "" {
+		return msg(m.cfgErr)
+	}
+	if len(m.cfgRows) == 0 {
+		return msg(lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("Loading config..."))
+	}
+	top := min(max(m.cfgViewport.YOffset, 0), len(m.cfgRows))
+	end := min(top+h, len(m.cfgRows))
+	w := m.cfgViewport.Width
+	text := lipgloss.NewStyle().Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(strings.Join(m.cfgRows[top:end], "\n"))
+	bar := scrollbar(h, len(m.cfgRows), m.cfgViewport.YOffset)
+	return lipgloss.JoinHorizontal(lipgloss.Top, text, bar)
+}
+
+// JSON syntax colors (256-color palette).
+const (
+	jsonKeyColor     = "75"
+	jsonStringColor  = "114"
+	jsonNumberColor  = "180"
+	jsonLiteralColor = "203"
+	jsonPunctColor   = "240"
+)
+
+// jsonSpan is a run of one line with one color ("" = unstyled).
+type jsonSpan struct {
+	text  string
+	color string
+}
+
+// jsonSpans splits one line of indented JSON into colored runs. The runs
+// always concatenate back to the exact input, whatever it contains.
+func jsonSpans(line string) []jsonSpan {
+	var spans []jsonSpan
+	add := func(text, color string) {
+		if text == "" {
+			return
+		}
+		if n := len(spans); n > 0 && spans[n-1].color == "" && color == "" {
+			spans[n-1].text += text // merge neighbouring plain runs
+			return
+		}
+		spans = append(spans, jsonSpan{text, color})
+	}
+	for i := 0; i < len(line); {
+		c := line[i]
+		switch {
+		case c == '"':
+			j := i + 1
+			for j < len(line) && line[j] != '"' {
+				if line[j] == '\\' && j+1 < len(line) {
+					j++
+				}
+				j++
+			}
+			j = min(j+1, len(line))
+			color := jsonStringColor
+			if rest := strings.TrimLeft(line[j:], " "); strings.HasPrefix(rest, ":") {
+				color = jsonKeyColor
+			}
+			add(line[i:j], color)
+			i = j
+		case strings.IndexByte("{}[],:", c) >= 0:
+			add(line[i:i+1], jsonPunctColor)
+			i++
+		case c == '-' || (c >= '0' && c <= '9'):
+			j := i + 1
+			for j < len(line) && strings.IndexByte("0123456789+-.eE", line[j]) >= 0 {
+				j++
+			}
+			add(line[i:j], jsonNumberColor)
+			i = j
+		case c >= 'a' && c <= 'z':
+			j := i + 1
+			for j < len(line) && line[j] >= 'a' && line[j] <= 'z' {
+				j++
+			}
+			word := line[i:j]
+			if word == "true" || word == "false" || word == "null" {
+				add(word, jsonLiteralColor)
+			} else {
+				add(word, "")
+			}
+			i = j
+		default:
+			j := i + 1
+			for j < len(line) && !strings.ContainsRune("\"{}[],:-0123456789abcdefghijklmnopqrstuvwxyz", rune(line[j])) {
+				j++
+			}
+			add(line[i:j], "")
+			i = j
+		}
+	}
+	return spans
+}
+
+// renderSpans draws the part [from,to) (byte offsets of the plain line) of
+// the spans, each run in its own color.
+func renderSpans(spans []jsonSpan, from, to int) string {
+	var b strings.Builder
+	pos := 0
+	for _, sp := range spans {
+		a, z := max(from, pos), min(to, pos+len(sp.text))
+		pos += len(sp.text)
+		if a >= z {
+			continue
+		}
+		piece := sp.text[a-(pos-len(sp.text)) : z-(pos-len(sp.text))]
+		if sp.color == "" {
+			b.WriteString(piece)
+		} else {
+			b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(sp.color)).Render(piece))
+		}
+	}
+	return b.String()
+}
+
+// colorizeJSONLine colors one line of indented JSON. Stripping the ANSI codes
+// gives back the line unchanged.
+func colorizeJSONLine(line string) string {
+	return renderSpans(jsonSpans(line), 0, len(line))
+}
+
+// wrapJSONLine hard-wraps a JSON line to width cells and colors every row. The
+// line is colored first and cut afterwards, so a wrapped string keeps its color
+// on every row. If wrapping ever changed the text, rows are colored alone.
+func wrapJSONLine(line string, width int) []string {
+	parts := wrapRows(line, width)
+	rows := make([]string, len(parts))
+	spans := jsonSpans(line)
+	pos := 0
+	for i, p := range parts {
+		if !strings.HasPrefix(line[pos:], p.plain) {
+			for j, q := range parts { // not a plain cut: color each row on its own
+				rows[j] = colorizeJSONLine(q.plain)
+			}
+			return rows
+		}
+		rows[i] = renderSpans(spans, pos, pos+len(p.plain))
+		pos += len(p.plain)
+	}
+	return rows
 }

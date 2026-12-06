@@ -2,6 +2,7 @@ package container
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -347,4 +348,39 @@ func GetStats(id string) (Stats, error) {
 		return Stats{}, err
 	}
 	return ParseStats(output)
+}
+
+// FormatJSON normalizes the JSON printed by `container inspect`: it is
+// compacted and indented again with two spaces, so empty arrays and objects
+// print as [] and {} instead of spanning blank lines. Key order and values are
+// kept as they are. Invalid JSON gives an error and no text.
+func FormatJSON(raw []byte) (string, error) {
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err != nil {
+		return "", fmt.Errorf("invalid JSON: %w", err)
+	}
+	var out bytes.Buffer
+	if err := json.Indent(&out, compact.Bytes(), "", "  "); err != nil {
+		return "", fmt.Errorf("invalid JSON: %w", err)
+	}
+	return out.String(), nil
+}
+
+// GetConfig returns the whole configuration of a container: the output of
+// `container inspect <id>` formatted by FormatJSON. It includes everything the
+// CLI reports, environment variables with their values too. When the output
+// is not valid JSON the CLI text is returned as it is, with an error.
+func GetConfig(id string) (string, error) {
+	if id == "" || strings.HasPrefix(id, "-") {
+		return "", fmt.Errorf("invalid container id %q", id)
+	}
+	raw, err := inspect(id)
+	if err != nil {
+		return "", err
+	}
+	text, err := FormatJSON([]byte(raw))
+	if err != nil {
+		return raw, err
+	}
+	return text, nil
 }
