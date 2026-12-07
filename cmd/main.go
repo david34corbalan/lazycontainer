@@ -128,30 +128,10 @@ type model struct {
 	logsViewport viewport.Model
 
 	// live logs: follow starts the stream (container.FollowLogs, replaceable
-	// in tests); stream is the one currently open, logLines its last lines.
-	follow   followFunc
-	stream   *logStream
-	logGen   int // bumped whenever the stream changes, to drop stale chunks
-	logLines []string
-	logsErr  string
-
-	// wrapped logs: logWrap caches the rows of every raw line for width
-	// logWrapW; logRows is the flattened list the viewport scrolls over and
-	// logStarts[i] the first row of raw line i (one extra entry ends the list).
-	logWrap   [][]logRow
-	logWrapW  int
-	logRows   []logRow
-	logStarts []int
-
-	// selection of logs text. Positions name a raw line, a row of its wrap and
-	// a column, so they stay on the same text while lines arrive or the user
-	// scrolls. logSel is set once the mouse moved away from the press cell.
-	copy      func(string) error // clipboard (replaceable in tests)
-	logSel    bool
-	logDrag   bool // the left button is held after a press on the logs text
-	logAnchor logPos
-	logHead   logPos
-	logNotice string
+	// in tests); the state of the logs lives in the embedded logsPanel.
+	follow followFunc
+	logsPanel
+	copy func(string) error // clipboard (replaceable in tests)
 
 	width  int
 	height int
@@ -168,6 +148,34 @@ type model struct {
 	statsErr error
 	hasStats bool // stats holds a good sample of statsID
 	statsGen int
+}
+
+// logsPanel is the state of the live logs: the open stream, its lines, the
+// wrapped rows the viewport scrolls over and the mouse selection. It is
+// embedded in model, so its fields are used as m.logLines, m.stream, ...
+type logsPanel struct {
+	// stream is the one currently open, logLines its last lines.
+	stream   *logStream
+	logGen   int // bumped whenever the stream changes, to drop stale chunks
+	logLines []string
+	logsErr  string
+
+	// wrapped logs: logWrap caches the rows of every raw line for width
+	// logWrapW; logRows is the flattened list the viewport scrolls over and
+	// logStarts[i] the first row of raw line i (one extra entry ends the list).
+	logWrap   [][]logRow
+	logWrapW  int
+	logRows   []logRow
+	logStarts []int
+
+	// selection of logs text. Positions name a raw line, a row of its wrap and
+	// a column, so they stay on the same text while lines arrive or the user
+	// scrolls. logSel is set once the mouse moved away from the press cell.
+	logSel    bool
+	logDrag   bool // the left button is held after a press on the logs text
+	logAnchor logPos
+	logHead   logPos
+	logNotice string
 }
 
 // logRow is one screen row of a (possibly wrapped) raw log line.
