@@ -1185,87 +1185,50 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return nm, tea.Batch(cmd, logs, details)
 }
 
+// update routes a message to the handler that owns it:
+//
+//   - tea.KeyMsg: updateKey (modals, menu, global keys, then the focused widget)
+//   - tea.MouseMsg: updateMouse
+//   - everything else (resize, ticks, answers of commands): updateAsync
+//
+// A message updateAsync does not finish (a resize, an unknown type) goes to
+// forwardToFocused, like a key no global handler took.
 func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmd tea.Cmd
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		return m.updateKey(msg)
+	case tea.MouseMsg:
+		return m.updateMouse(msg)
+	}
+	next, cmd, done := m.updateAsync(msg)
+	if done {
+		return next, cmd
+	}
+	return next.forwardToFocused(msg)
+}
 
+// updateAsync handles the messages that are not input: window size, answers
+// of commands and ticks. done is false when the message must also reach the
+// focused widget: a resize (applied first) and any type it does not know.
+func (m model) updateAsync(msg tea.Msg) (next model, cmd tea.Cmd, done bool) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.resize(msg.Width, msg.Height)
+		return m, nil, false
 	case logChunkMsg:
-		if msg.gen != m.logGen || m.stream == nil {
-			return m, nil // chunk of a stream that was replaced or closed
-		}
-		m.appendLogs(msg.lines)
-		if msg.done {
-			m.stream.ended = true
-			if msg.err != nil {
-				m.logsErr = "log stream ended: " + msg.err.Error()
-				m.renderLogs()
-			}
-			return m, nil
-		}
-		return m, waitLogs(m.stream)
+		cmd = m.onLogChunk(msg)
 	case detailsMsg:
 		if msg.gen != m.detailsGen || msg.key != m.detailsKey {
-			return m, nil // answer of a request that was replaced
+			return m, nil, true // answer of a request that was replaced
 		}
 		m.applyDetails(msg)
-		return m, nil
 	case statsMsg:
-		if msg.gen != m.statsGen {
-			return m, nil // answer of a loop that was replaced
-		}
-		if msg.err == nil {
-			m.stats, m.statsID, m.hasStats = msg.stats, msg.id, true
-		} else if msg.id != m.statsID {
-			m.hasStats = false // never show another container's numbers
-			m.statsID = msg.id
-		}
-		m.statsErr = msg.err
-		if !m.statsActive() {
-			return m, nil
-		}
-		return m, statsTick(msg.gen)
+		cmd = m.onStats(msg)
 	case statsTickMsg:
 		if msg.gen != m.statsGen || !m.statsActive() {
-			return m, nil
+			return m, nil, true
 		}
-		return m, m.fetchStatsCmd()
-	case tea.MouseMsg:
-		if m.confirm != nil || m.volConfirm != nil {
-			return m, nil
-		}
-		if m.menu != nil {
-			return m.menuMouse(msg)
-		}
-		if m.logDrag && (msg.Action == tea.MouseActionMotion || msg.Action == tea.MouseActionRelease) {
-			return m, m.logsMouse(msg)
-		}
-		m.logDrag = false // a new press or a wheel turn means the drag is over
-		p, ok := m.paneAt(msg.X, msg.Y)
-		if !ok {
-			return m, nil
-		}
-		if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress {
-			if p == paneContainers || p == paneImages {
-				return m, m.clickList(p, msg.X, msg.Y)
-			}
-			cmd = m.focusPane(p)
-			if p == paneInfo && m.logsTextVisible() {
-				return m, tea.Batch(cmd, m.logsMouse(msg))
-			}
-			return m, cmd
-		}
-		// wheel over the logs or the config scrolls them, whatever panel has the focus
-		if p == paneInfo && m.source == paneContainers {
-			switch m.containerTab {
-			case containerLogsTab:
-				m.logsViewport, cmd = m.logsViewport.Update(msg)
-			case containerConfigTab:
-				m.cfgViewport, cmd = m.cfgViewport.Update(msg)
-			}
-		}
-		return m, cmd
+		cmd = m.fetchStatsCmd()
 	case logCopiedMsg:
 		if msg.err != nil {
 			m.logNotice = "Copy failed: " + msg.err.Error()
@@ -1274,46 +1237,15 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.logNotice = fmt.Sprintf("Copied %d lines", msg.lines)
 		}
-		return m, nil
 	case listTickMsg:
 		if msg.gen != m.listGen {
-			return m, nil // tick of a replaced loop
+			return m, nil, true // tick of a replaced loop
 		}
-		return m, fetchListCmd(m.listGen)
+		cmd = fetchListCmd(m.listGen)
 	case listMsg:
-		if msg.gen != m.listGen {
-			// requested before an action finished: it may show the old state.
-			// The reply to the refresh asked by actionDoneMsg follows.
-			return m, nil
-		}
-		// the answer is newer than every finished action: their transient
-		// states can go now, so the row never flashes the old state
-		for id := range m.settling {
-			delete(m.pending, id)
-			delete(m.settling, id)
-		}
-		// a failed refresh keeps the last known list; the next tick retries
-		if msg.err == nil {
-			m.setContainers(msg.containers)
-		} else {
-			m.setContainers(m.containers)
-		}
-		return m, listTick(m.listGen)
+		cmd = m.onList(msg)
 	case actionDoneMsg:
-		if msg.err != nil {
-			m.infoBox = fmt.Sprintf("Failed to %s %s: %v", msg.label, msg.id, msg.err)
-		} else {
-			m.infoBox = fmt.Sprintf("Container %s: %s done", msg.id, msg.label)
-		}
-		// keep the transient state until the fresh list arrives (settling)
-		if m.settling == nil {
-			m.settling = map[string]bool{}
-		}
-		m.settling[msg.id] = true
-		m.listGen++
-		// the old loop's tick and answer are now stale and die by themselves;
-		// this refresh starts the only loop that stays alive
-		return m, fetchListCmd(m.listGen)
+		cmd = m.onActionDone(msg)
 	case imagesDeletedMsg:
 		m.deleting = false
 		m.source = paneImages
@@ -1321,35 +1253,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.listErr == nil {
 			m.setImages(msg.images)
 		}
-		return m, nil
 	case volumesListMsg:
-		if msg.gen != m.volGen {
-			return m, nil // answer of a list that was replaced
-		}
-		m.volLoading = false
-		if msg.err != nil {
-			m.volErr = msg.err.Error()
-			m.volumeNotice("Error listing volumes: " + m.volErr)
-			m.refreshVolumeRows()
-			return m, nil
-		}
-		m.volErr = ""
-		m.setVolumes(msg.volumes)
-		return m, nil
+		m.onVolumesList(msg)
 	case networksListMsg:
-		if msg.gen != m.netGen {
-			return m, nil // answer of a list that was replaced
-		}
-		m.netLoading = false
-		if msg.err != nil {
-			m.netErr = msg.err.Error()
-			m.networkNotice("Error listing networks: " + m.netErr)
-			m.refreshNetworkRows()
-			return m, nil
-		}
-		m.netErr = ""
-		m.setNetworks(msg.networks)
-		return m, nil
+		m.onNetworksList(msg)
 	case volumesDeletedMsg:
 		m.deleting = false
 		m.volLoading = false
@@ -1360,142 +1267,378 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.refreshVolumeRows()
 		}
+	default:
+		return m, nil, false
+	}
+	return m, cmd, true
+}
+
+// onLogChunk appends the lines of the open stream and asks for the next
+// chunk, unless the stream ended.
+func (m *model) onLogChunk(msg logChunkMsg) tea.Cmd {
+	if msg.gen != m.logGen || m.stream == nil {
+		return nil // chunk of a stream that was replaced or closed
+	}
+	m.appendLogs(msg.lines)
+	if msg.done {
+		m.stream.ended = true
+		if msg.err != nil {
+			m.logsErr = "log stream ended: " + msg.err.Error()
+			m.renderLogs()
+		}
+		return nil
+	}
+	return waitLogs(m.stream)
+}
+
+// onStats stores a stats sample and schedules the next one while the tab is
+// visible.
+func (m *model) onStats(msg statsMsg) tea.Cmd {
+	if msg.gen != m.statsGen {
+		return nil // answer of a loop that was replaced
+	}
+	if msg.err == nil {
+		m.stats, m.statsID, m.hasStats = msg.stats, msg.id, true
+	} else if msg.id != m.statsID {
+		m.hasStats = false // never show another container's numbers
+		m.statsID = msg.id
+	}
+	m.statsErr = msg.err
+	if !m.statsActive() {
+		return nil
+	}
+	return statsTick(msg.gen)
+}
+
+// onList applies a container list answer and schedules the next tick.
+func (m *model) onList(msg listMsg) tea.Cmd {
+	if msg.gen != m.listGen {
+		// requested before an action finished: it may show the old state.
+		// The reply to the refresh asked by actionDoneMsg follows.
+		return nil
+	}
+	// the answer is newer than every finished action: their transient
+	// states can go now, so the row never flashes the old state
+	for id := range m.settling {
+		delete(m.pending, id)
+		delete(m.settling, id)
+	}
+	// a failed refresh keeps the last known list; the next tick retries
+	if msg.err == nil {
+		m.setContainers(msg.containers)
+	} else {
+		m.setContainers(m.containers)
+	}
+	return listTick(m.listGen)
+}
+
+// onActionDone reports the end of a start/stop/restart and starts the refresh
+// that clears its transient state.
+func (m *model) onActionDone(msg actionDoneMsg) tea.Cmd {
+	if msg.err != nil {
+		m.infoBox = fmt.Sprintf("Failed to %s %s: %v", msg.label, msg.id, msg.err)
+	} else {
+		m.infoBox = fmt.Sprintf("Container %s: %s done", msg.id, msg.label)
+	}
+	// keep the transient state until the fresh list arrives (settling)
+	if m.settling == nil {
+		m.settling = map[string]bool{}
+	}
+	m.settling[msg.id] = true
+	m.listGen++
+	// the old loop's tick and answer are now stale and die by themselves;
+	// this refresh starts the only loop that stays alive
+	return fetchListCmd(m.listGen)
+}
+
+// onVolumesList applies the answer of a volume list request.
+func (m *model) onVolumesList(msg volumesListMsg) {
+	if msg.gen != m.volGen {
+		return // answer of a list that was replaced
+	}
+	m.volLoading = false
+	if msg.err != nil {
+		m.volErr = msg.err.Error()
+		m.volumeNotice("Error listing volumes: " + m.volErr)
+		m.refreshVolumeRows()
+		return
+	}
+	m.volErr = ""
+	m.setVolumes(msg.volumes)
+}
+
+// onNetworksList applies the answer of a network list request.
+func (m *model) onNetworksList(msg networksListMsg) {
+	if msg.gen != m.netGen {
+		return // answer of a list that was replaced
+	}
+	m.netLoading = false
+	if msg.err != nil {
+		m.netErr = msg.err.Error()
+		m.networkNotice("Error listing networks: " + m.netErr)
+		m.refreshNetworkRows()
+		return
+	}
+	m.netErr = ""
+	m.setNetworks(msg.networks)
+}
+
+// updateMouse handles clicks, drags and the wheel. Confirm modals ignore the
+// mouse and the keybindings menu owns it while open.
+func (m model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if m.confirm != nil || m.volConfirm != nil {
 		return m, nil
-	case tea.KeyMsg:
-		if m.confirm != nil || m.volConfirm != nil {
-			switch msg.String() {
-			case "y":
-				if m.volConfirm != nil {
-					return m, m.runVolConfirm()
-				}
-				return m, m.runConfirm()
-			case "n", "esc":
-				m.confirm = nil
-				m.volConfirm = nil
-			case "ctrl+c":
-				m.stopLogs()
-				return m, tea.Quit
-			}
-			return m, nil
-		}
-		if m.menu != nil {
-			return m.menuKey(msg)
-		}
-		switch msg.String() {
-		case keyHelp:
-			m.menu = &menuState{}
-			m.menuSync()
-			return m, nil
-		case keyStart, keyStop, keyRestart:
-			if m.focus == paneImages {
-				return m, nil
-			}
-			c, ok := m.selectedContainer()
-			if !ok {
-				m.infoBox = "No container selected"
-				return m, nil
-			}
-			if _, busy := m.pending[c.ID]; busy && !m.settling[c.ID] {
-				return m, nil // one action at a time per container
-			}
-			a := actions[msg.String()]
-			if m.pending == nil {
-				m.pending = map[string]string{}
-			}
-			m.pending[c.ID] = a.pending
-			delete(m.settling, c.ID)
-			m.setContainers(m.containers) // show the transient state now
-			m.infoBox = fmt.Sprintf("Running %s on %s...", a.label, c.ID)
-			return m, containerAction(a.label, c.ID, a.run)
-		case keyDelete, keyDeleteAll:
-			if m.focus != paneImages {
-				break // not ours: the focused table keeps its own keys
-			}
-			if m.deleting {
-				return m, nil // one deletion at a time
-			}
-			switch m.pane2 {
-			case tabNetworks:
-				return m, nil // networks are read-only; d must not reach the table either
-			case tabVolumes:
-				if msg.String() == keyDelete {
-					m.askDeleteVolumes()
-				}
-				return m, nil // p (prune) does nothing for volumes
-			}
-			if msg.String() == keyDelete {
-				m.askDeleteSelected()
-			} else {
-				m.askDeleteDangling()
-			}
-			return m, nil
-		case keyToggle:
-			// space collapses/expands the group; it must not reach the table
-			// (where it is PageDown). Other panes keep their own behavior.
-			if m.focus == paneContainers {
-				return m, m.toggleGroup()
-			}
-			if m.focus == paneImages && m.pane2 == tabVolumes {
-				m.toggleMark()
-				return m, nil
-			}
-			if m.focus == paneImages && m.pane2 == tabNetworks {
-				return m, nil // nothing to mark; it is not a page down either
-			}
-		case "esc":
-			if m.focus == paneInfo && (m.logSel || m.logDrag) {
-				m.clearSelection()
-				return m, nil
-			}
-			cmd, _ := m.navigate("esc")
-			return m, cmd
-		case "h", "l", "tab", "shift+tab", "1", "2", "3", "0":
-			// panel navigation: handled here so the keys never reach the
-			// tables or the viewports (which bind h/l to horizontal scrolling).
-			// left/right are deliberately not bound: they fall through to the
-			// widget, where the viewports' horizontal step is 0 (no scroll)
-			cmd, _ := m.navigate(msg.String())
-			return m, cmd
-		case "q", "ctrl+c":
-			m.stopLogs()
-			return m, tea.Quit
-		case "[", "]":
-			// the only tab keys. Pane 2 has Images/Volumes/Networks; the
-			// container tabs work from the details panel while it shows a
-			// container and also from the containers list (pane 1 has no tabs
-			// of its own), where they show the selected container.
-			dir := 1
-			if msg.String() == "[" {
-				dir = -1
-			}
-			switch {
-			case m.focus == paneImages:
-				return m, m.switchPane2Tab(m.pane2Index() + dir)
-			case m.focus == paneContainers || m.source == paneContainers:
-				m.source = paneContainers
-				return m, m.cycleTab(dir)
-			}
-		case "enter":
-			switch m.focus {
-			case paneImages:
-				switch m.pane2 {
-				case tabVolumes:
-					m.loadVolumeInfo()
-				case tabNetworks:
-					m.loadNetworkInfo()
-				default:
-					m.loadImageInfo()
-				}
-			case paneContainers:
-				return m, m.openSelectedContainer()
-			case paneInfo:
-				if m.source == paneContainers {
-					return m, m.openContainerTab()
-				}
-			}
+	}
+	if m.menu != nil {
+		return m.menuMouse(msg)
+	}
+	if m.logDrag && (msg.Action == tea.MouseActionMotion || msg.Action == tea.MouseActionRelease) {
+		cmd := m.logsMouse(msg)
+		return m, cmd
+	}
+	m.logDrag = false // a new press or a wheel turn means the drag is over
+	p, ok := m.paneAt(msg.X, msg.Y)
+	if !ok {
+		return m, nil
+	}
+	var cmd tea.Cmd
+	if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress {
+		cmd = m.pressPane(p, msg)
+	} else {
+		cmd = m.wheelPane(p, msg)
+	}
+	return m, cmd
+}
+
+// pressPane handles a left press on pane p: a list click, or a focus change
+// (plus the start of a selection when the press is on the logs text).
+func (m *model) pressPane(p pane, msg tea.MouseMsg) tea.Cmd {
+	if p == paneContainers || p == paneImages {
+		return m.clickList(p, msg.X, msg.Y)
+	}
+	cmd := m.focusPane(p)
+	if p == paneInfo && m.logsTextVisible() {
+		logs := m.logsMouse(msg)
+		return tea.Batch(cmd, logs)
+	}
+	return cmd
+}
+
+// wheelPane scrolls the logs or the config when the pointer is over pane 3,
+// whatever panel has the focus. Any other button or pane does nothing.
+func (m *model) wheelPane(p pane, msg tea.MouseMsg) (cmd tea.Cmd) {
+	if p == paneInfo && m.source == paneContainers {
+		switch m.containerTab {
+		case containerLogsTab:
+			m.logsViewport, cmd = m.logsViewport.Update(msg)
+		case containerConfigTab:
+			m.cfgViewport, cmd = m.cfgViewport.Update(msg)
 		}
 	}
+	return cmd
+}
 
+// updateKey handles a key: the confirm modals first, then the keybindings
+// menu, then the global keys. A key no global handler takes goes to the
+// focused widget.
+func (m model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.confirm != nil || m.volConfirm != nil {
+		return m.confirmKey(msg)
+	}
+	if m.menu != nil {
+		return m.menuKey(msg)
+	}
+	next, cmd, done := m.globalKey(msg)
+	if done {
+		return next, cmd
+	}
+	return next.forwardToFocused(msg)
+}
+
+// confirmKey answers a deletion modal; it swallows every key.
+func (m model) confirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "y":
+		if m.volConfirm != nil {
+			cmd := m.runVolConfirm()
+			return m, cmd
+		}
+		cmd := m.runConfirm()
+		return m, cmd
+	case "n", "esc":
+		m.confirm = nil
+		m.volConfirm = nil
+	case "ctrl+c":
+		m.stopLogs()
+		return m, tea.Quit
+	}
+	return m, nil
+}
+
+// globalKey handles the keys that act before any widget sees them. done is
+// false when the key was not consumed and must reach the focused widget; the
+// returned model keeps the changes made on the way (enter on the images panel
+// loads the details and still reaches the table).
+func (m model) globalKey(msg tea.KeyMsg) (next model, cmd tea.Cmd, done bool) {
+	switch k := msg.String(); k {
+	case keyHelp:
+		m.menu = &menuState{}
+		m.menuSync()
+		return m, nil, true
+	case keyStart, keyStop, keyRestart:
+		cmd = m.actionKey(k)
+		return m, cmd, true
+	case keyDelete, keyDeleteAll:
+		if cmd, ok := m.deleteKey(k); ok {
+			return m, cmd, true
+		}
+	case keyToggle:
+		if cmd, ok := m.toggleKey(); ok {
+			return m, cmd, true
+		}
+	case "esc":
+		if m.focus == paneInfo && (m.logSel || m.logDrag) {
+			m.clearSelection()
+			return m, nil, true
+		}
+		cmd, _ := m.navigate("esc")
+		return m, cmd, true
+	case "h", "l", "tab", "shift+tab", "1", "2", "3", "0":
+		// panel navigation: handled here so the keys never reach the
+		// tables or the viewports (which bind h/l to horizontal scrolling).
+		// left/right are deliberately not bound: they fall through to the
+		// widget, where the viewports' horizontal step is 0 (no scroll)
+		cmd, _ := m.navigate(k)
+		return m, cmd, true
+	case "q", "ctrl+c":
+		m.stopLogs()
+		return m, tea.Quit, true
+	case "[", "]":
+		if cmd, ok := m.tabKey(k); ok {
+			return m, cmd, true
+		}
+	case "enter":
+		if cmd, ok := m.enterKey(); ok {
+			return m, cmd, true
+		}
+	}
+	return m, nil, false
+}
+
+// actionKey starts, stops or restarts the selected container. The images
+// panel ignores these keys.
+func (m *model) actionKey(k string) tea.Cmd {
+	if m.focus == paneImages {
+		return nil
+	}
+	c, ok := m.selectedContainer()
+	if !ok {
+		m.infoBox = "No container selected"
+		return nil
+	}
+	if _, busy := m.pending[c.ID]; busy && !m.settling[c.ID] {
+		return nil // one action at a time per container
+	}
+	a := actions[k]
+	if m.pending == nil {
+		m.pending = map[string]string{}
+	}
+	m.pending[c.ID] = a.pending
+	delete(m.settling, c.ID)
+	m.setContainers(m.containers) // show the transient state now
+	m.infoBox = fmt.Sprintf("Running %s on %s...", a.label, c.ID)
+	return containerAction(a.label, c.ID, a.run)
+}
+
+// deleteKey handles d/p. ok is false outside the images panel: the focused
+// table keeps its own keys.
+func (m *model) deleteKey(k string) (cmd tea.Cmd, ok bool) {
+	if m.focus != paneImages {
+		return nil, false
+	}
+	if m.deleting {
+		return nil, true // one deletion at a time
+	}
+	switch m.pane2 {
+	case tabNetworks:
+		return nil, true // networks are read-only; d must not reach the table either
+	case tabVolumes:
+		if k == keyDelete {
+			m.askDeleteVolumes()
+		}
+		return nil, true // p (prune) does nothing for volumes
+	}
+	if k == keyDelete {
+		m.askDeleteSelected()
+	} else {
+		m.askDeleteDangling()
+	}
+	return nil, true
+}
+
+// toggleKey handles space: it collapses/expands the group and must not reach
+// the table (where it is PageDown). Other panes keep their own behavior.
+func (m *model) toggleKey() (cmd tea.Cmd, ok bool) {
+	if m.focus == paneContainers {
+		return m.toggleGroup(), true
+	}
+	if m.focus == paneImages && m.pane2 == tabVolumes {
+		m.toggleMark()
+		return nil, true
+	}
+	if m.focus == paneImages && m.pane2 == tabNetworks {
+		return nil, true // nothing to mark; it is not a page down either
+	}
+	return nil, false
+}
+
+// tabKey handles [ and ], the only tab keys. Pane 2 has
+// Images/Volumes/Networks; the container tabs work from the details panel
+// while it shows a container and also from the containers list (pane 1 has no
+// tabs of its own), where they show the selected container.
+func (m *model) tabKey(k string) (cmd tea.Cmd, ok bool) {
+	dir := 1
+	if k == "[" {
+		dir = -1
+	}
+	switch {
+	case m.focus == paneImages:
+		return m.switchPane2Tab(m.pane2Index() + dir), true
+	case m.focus == paneContainers || m.source == paneContainers:
+		m.source = paneContainers
+		return m.cycleTab(dir), true
+	}
+	return nil, false
+}
+
+// enterKey opens the selection of the focused panel. Enter on the images
+// panel loads the details and still reaches the table (ok is false).
+func (m *model) enterKey() (cmd tea.Cmd, ok bool) {
+	switch m.focus {
+	case paneImages:
+		switch m.pane2 {
+		case tabVolumes:
+			m.loadVolumeInfo()
+		case tabNetworks:
+			m.loadNetworkInfo()
+		default:
+			m.loadImageInfo()
+		}
+	case paneContainers:
+		return m.openSelectedContainer(), true
+	case paneInfo:
+		if m.source == paneContainers {
+			return m.openContainerTab(), true
+		}
+	}
+	return nil, false
+}
+
+// forwardToFocused sends the message to the widget of the focused panel (the
+// table or the viewport) and applies what follows a selection change: header
+// skipping and the stats of the newly selected container.
+func (m model) forwardToFocused(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
 	switch m.focus {
 	case paneContainers:
 		before := m.containersTable.Cursor()
