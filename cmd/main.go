@@ -692,15 +692,15 @@ func (m *model) focusPane(p pane) tea.Cmd {
 }
 
 // navTarget maps a panel-navigation key to the panel it focuses (lazygit
-// style): h/left/shift+tab go to the previous panel, l/right/tab to the next
+// style): h/shift+tab go to the previous panel, l/tab to the next
 // (both wrap), 1/2/3 jump and 0 is the main view (the details panel). esc goes
 // back from the details panel to the panel that feeds it (m.source). ok is
 // false for any other key and for esc outside the details panel.
 func (m model) navTarget(k string) (target pane, ok bool) {
 	switch k {
-	case "h", "left", "shift+tab":
+	case "h", "shift+tab":
 		return (m.focus + paneCount - 1) % paneCount, true
-	case "l", "right", "tab":
+	case "l", "tab":
 		return (m.focus + 1) % paneCount, true
 	case "1":
 		return paneContainers, true
@@ -1449,9 +1449,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			cmd, _ := m.navigate("esc")
 			return m, cmd
-		case "h", "l", "left", "right", "tab", "shift+tab", "1", "2", "3", "0":
+		case "h", "l", "tab", "shift+tab", "1", "2", "3", "0":
 			// panel navigation: handled here so the keys never reach the
-			// tables or the viewports (which bind h/l/left/right to scrolling)
+			// tables or the viewports (which bind h/l to horizontal scrolling).
+			// left/right are deliberately not bound: they fall through to the
+			// widget, where the viewports' horizontal step is 0 (no scroll)
 			cmd, _ := m.navigate(msg.String())
 			return m, cmd
 		case "q", "ctrl+c":
@@ -3302,8 +3304,8 @@ var commands = []command{
 	{keys: "—", desc: "Read-only: pick items in their panel", section: secDetails, when: whenDetailsOfOther},
 
 	// Global
-	{keys: "h / ←", msg: runeMsg("h"), desc: "Previous panel", section: secGlobal},
-	{keys: "l / →", msg: runeMsg("l"), desc: "Next panel", section: secGlobal},
+	{keys: "h", msg: runeMsg("h"), desc: "Previous panel", section: secGlobal},
+	{keys: "l", msg: runeMsg("l"), desc: "Next panel", section: secGlobal},
 	{keys: "tab", msg: msgTab, desc: "Next panel", section: secGlobal},
 	{keys: "shift+tab", msg: msgShiftTab, desc: "Previous panel", section: secGlobal},
 	{keys: "1 2 3 / 0", msg: runeMsg("2"), desc: "Jump to panel 1 / 2 / 3 (0 = 3); enter runs 2", section: secGlobal, state: stateJumpTo2},

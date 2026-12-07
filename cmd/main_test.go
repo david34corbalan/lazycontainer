@@ -3178,7 +3178,7 @@ func TestVolumeConfirmCancelAndIgnoredKeys(t *testing.T) {
 	}
 	for name, k := range map[string]tea.Msg{
 		"x": key("x"), "enter": tea.KeyMsg{Type: tea.KeyEnter}, "tab": tea.KeyMsg{Type: tea.KeyTab}, "space": spaceKey(),
-		"down": tea.KeyMsg{Type: tea.KeyDown}, "d": key("d"), "p": key("p"), "v": key("v"), "]": key("]"), "[": key("["), "right": tea.KeyMsg{Type: tea.KeyRight}, "?": key("?"), "q": key("q"), "Y": key("Y"),
+		"down": tea.KeyMsg{Type: tea.KeyDown}, "d": key("d"), "p": key("p"), "v": key("v"), "]": key("]"), "[": key("["), "?": key("?"), "q": key("q"), "Y": key("Y"),
 	} {
 		m := open()
 		cursor := m.volumeTable.Cursor()
@@ -4709,12 +4709,12 @@ func effectCases() map[string]effectCase {
 				t.Errorf("2 must focus panel 2 (focus=%d)", a.focus)
 			}
 		}},
-		"Global|h / ←": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
+		"Global|h": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
 			if a.focus != paneInfo {
 				t.Errorf("h from panel 1 wraps to panel 3 (focus=%d)", a.focus)
 			}
 		}},
-		"Global|l / →": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
+		"Global|l": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
 			if a.focus != paneImages {
 				t.Errorf("l from panel 1 goes to panel 2 (focus=%d)", a.focus)
 			}
@@ -6721,7 +6721,7 @@ func TestMenuEnterOnNextTabFromVolumesGoesToNetworksAndLoads(t *testing.T) {
 
 // --- lazygit-style panel navigation ---
 //
-// h/left/shift+tab and l/right/tab move the focus between the three panels
+// h/shift+tab and l/tab move the focus between the three panels
 // (wrapping), 1/2/3/0 jump, esc goes back from the details panel, and [ / ]
 // are the only tab keys.
 
@@ -6731,8 +6731,8 @@ type navKey struct {
 }
 
 var (
-	navPrevKeys = []navKey{{"left", kt(tea.KeyLeft)}, {"h", key("h")}, {"shift+tab", kt(tea.KeyShiftTab)}}
-	navNextKeys = []navKey{{"right", kt(tea.KeyRight)}, {"l", key("l")}, {"tab", kt(tea.KeyTab)}}
+	navPrevKeys = []navKey{{"h", key("h")}, {"shift+tab", kt(tea.KeyShiftTab)}}
+	navNextKeys = []navKey{{"l", key("l")}, {"tab", kt(tea.KeyTab)}}
 	pane2Tabs3  = []pane2Tab{tabImages, tabVolumes, tabNetworks}
 )
 
@@ -6858,6 +6858,143 @@ func TestLeftRightAreNotTabKeysAnywhere(t *testing.T) {
 	}
 }
 
+// arrowKeys are the keys that used to move the focus between panels. They have
+// no binding now: pressing them must be a no-op everywhere.
+var arrowKeys = []navKey{{"left", kt(tea.KeyLeft)}, {"right", kt(tea.KeyRight)}}
+
+// longArrowFixture fills the logs and the Config viewports with lines much
+// wider than the pane, so they are wrapped and have a scrollbar.
+func longArrowFixture(t *testing.T, p2 pane2Tab, ct string, open bool) navFix {
+	t.Helper()
+	fx := navModel(t, p2, ct, open)
+	long := strings.Repeat("0123456789abcdef ", 30)
+	var lines []string
+	for i := 0; i < 80; i++ {
+		lines = append(lines, fmt.Sprintf("%d %s", i, long))
+	}
+	fx.m.appendLogs(lines)
+	fx.m.logsViewport.SetYOffset(7)
+	var cfg strings.Builder
+	cfg.WriteString("{\n")
+	for i := 0; i < 80; i++ {
+		fmt.Fprintf(&cfg, "  \"key%d\": \"%s\",\n", i, long)
+	}
+	cfg.WriteString("  \"end\": 1\n}")
+	fx.m.applyConfig(fx.m.cfgID, cfg.String(), nil)
+	fx.m.cfgViewport.SetYOffset(5)
+	return fx
+}
+
+func TestArrowKeysAreNotPanelNavigation(t *testing.T) {
+	for _, p2 := range pane2Tabs3 {
+		for _, ct := range containerTabs {
+			for _, open := range []bool{false, true} {
+				fx := longArrowFixture(t, p2, ct, open)
+				for from := pane(0); from < paneCount; from++ {
+					for _, k := range arrowKeys {
+						name := fmt.Sprintf("pane2=%d/tab=%s/open=%v/from=%d/%s", p2, ct, open, from, k.name)
+						t.Run(name, func(t *testing.T) {
+							base := fx.m
+							base.focusPane(from)
+							got, cmd := press(t, base, k.msg)
+							if got.focus != from || visibleTableFocused(got) != from {
+								t.Errorf("focus changed from %d to %d (table focus %d) with key %s", from, got.focus, visibleTableFocused(got), k.name)
+							}
+							if got.pane2 != base.pane2 || got.containerTab != base.containerTab || got.source != base.source {
+								t.Errorf("pane2/tab/source changed with key %s", k.name)
+							}
+							if cmd != nil {
+								t.Errorf("key %s returned a command", k.name)
+							}
+							if a, b := fx.snap(base), fx.snap(got); !reflect.DeepEqual(a, b) {
+								t.Errorf("state changed:\nbefore %+v\nafter  %+v", a, b)
+							}
+							if base.View() != got.View() {
+								t.Errorf("View changed with key %s", k.name)
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestArrowKeysNeverScrollLogsOrConfigHorizontally(t *testing.T) {
+	for _, ct := range []string{containerLogsTab, containerConfigTab} {
+		fx := longArrowFixture(t, tabImages, ct, false)
+		fx.m.focusPane(paneInfo)
+		if ct == containerLogsTab && fx.m.logsViewport.TotalLineCount() <= fx.m.logsViewport.Height {
+			t.Fatal("setup: logs must overflow the viewport")
+		}
+		if ct == containerConfigTab && fx.m.cfgViewport.TotalLineCount() <= fx.m.cfgViewport.Height {
+			t.Fatal("setup: config must overflow the viewport")
+		}
+		view := fx.m.View()
+		cur := fx.m
+		for i := 0; i < 5; i++ {
+			for _, k := range arrowKeys {
+				var cmd tea.Cmd
+				cur, cmd = press(t, cur, k.msg)
+				if cmd != nil {
+					t.Errorf("%s: %s returned a command", ct, k.name)
+				}
+			}
+		}
+		if cur.View() != view {
+			t.Errorf("%s: View changed after pressing the arrows", ct)
+		}
+		if cur.focus != paneInfo || cur.logsViewport.YOffset != fx.m.logsViewport.YOffset || cur.cfgViewport.YOffset != fx.m.cfgViewport.YOffset {
+			t.Errorf("%s: focus=%d offsets %d/%d", ct, cur.focus, cur.logsViewport.YOffset, cur.cfgViewport.YOffset)
+		}
+	}
+}
+
+func TestArrowKeysAreInertWithMenuFilterAndConfirm(t *testing.T) {
+	ms := menuModels(t)
+	for _, name := range []string{"containers", "images", "details-cont"} {
+		m := openMenu(t, ms[name])
+		m, _ = press(t, m, key("/"))
+		m = typeText(t, m, "ab")
+		for _, k := range arrowKeys {
+			got, cmd := press(t, m, k.msg)
+			if got.menu == nil || got.menu.filter != "ab" || !got.menu.filtering || got.focus != m.focus || cmd != nil {
+				t.Errorf("%s: %s in the menu filter changed something (filter=%q)", name, k.name, got.menu.filter)
+			}
+		}
+	}
+	fi := &fakeImages{all: sampleImages()}
+	m, _ := press(t, selectImage(imagesModel(fi), sampleImages()[1].Reference), key("d"))
+	if m.confirm == nil {
+		t.Fatal("setup: confirm expected")
+	}
+	for _, k := range arrowKeys {
+		got, cmd := press(t, m, k.msg)
+		if got.confirm == nil || got.focus != m.focus || cmd != nil {
+			t.Errorf("%s with a confirm open changed something", k.name)
+		}
+	}
+}
+
+func TestMenuNeverPresentsArrowsAsNavigation(t *testing.T) {
+	for name, m := range menuModels(t) {
+		for _, it := range buildMenuItems(m, "") {
+			if it.header {
+				continue
+			}
+			text := strings.ToLower(it.cmd.keys + " " + it.cmd.desc)
+			for _, bad := range []string{"←", "→", "left", "right"} {
+				if strings.Contains(text, bad) {
+					t.Errorf("%s: row %q %q mentions %q", name, it.cmd.keys, it.cmd.desc, bad)
+				}
+			}
+		}
+		if strings.ContainsAny(menuText(openMenu(t, m)), "←→") {
+			t.Errorf("%s: the open menu draws an arrow glyph", name)
+		}
+	}
+}
+
 func TestPanelKeysNeverScrollTheDetailsViewports(t *testing.T) {
 	for _, ct := range []string{containerLogsTab, containerConfigTab} {
 		fx := navModel(t, tabImages, ct, false)
@@ -6866,7 +7003,7 @@ func TestPanelKeysNeverScrollTheDetailsViewports(t *testing.T) {
 		if ct == containerLogsTab && before.LogOff == 0 || ct == containerConfigTab && before.CfgOff == 0 {
 			t.Fatalf("%s: setup must leave the viewport scrolled (%+v)", ct, before.LogOff)
 		}
-		for _, k := range []tea.Msg{key("h"), key("l"), kt(tea.KeyLeft), kt(tea.KeyRight)} {
+		for _, k := range []tea.Msg{key("h"), key("l")} {
 			got, _ := press(t, fx.m, k)
 			if got.focus == paneInfo {
 				t.Errorf("%s: %v must leave the details panel", ct, k)
@@ -7069,7 +7206,7 @@ func TestBracketsInDetailsFollowWhatItShows(t *testing.T) {
 
 var allNavKeys = []navKey{
 	{"h", key("h")}, {"l", key("l")}, {"1", key("1")}, {"2", key("2")}, {"3", key("3")}, {"0", key("0")},
-	{"left", kt(tea.KeyLeft)}, {"right", kt(tea.KeyRight)}, {"tab", kt(tea.KeyTab)}, {"shift+tab", kt(tea.KeyShiftTab)},
+	{"tab", kt(tea.KeyTab)}, {"shift+tab", kt(tea.KeyShiftTab)},
 	{"[", key("[")}, {"]", key("]")},
 }
 
@@ -7148,7 +7285,7 @@ func TestMenuListsPanelNavigationAndNoArrowTabs(t *testing.T) {
 				t.Errorf("%s: leftover arrow row %q %q", name, c.keys, c.desc)
 			}
 		}
-		for _, k := range []string{"h / ←", "l / →", "tab", "shift+tab", "1 2 3 / 0"} {
+		for _, k := range []string{"h", "l", "tab", "shift+tab", "1 2 3 / 0"} {
 			if !hasKeys(m, k) {
 				t.Errorf("%s: Global lacks %q", name, k)
 			}
