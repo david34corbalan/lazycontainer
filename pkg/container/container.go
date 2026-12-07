@@ -33,6 +33,11 @@ type Container struct {
 	// state), without duplicates, in mount order. Bind and tmpfs mounts are
 	// not listed.
 	Volumes []string
+
+	// Networks are the names of the networks the container references, in any
+	// state: configuration.networks first, then the ones only seen in
+	// status.networks, without duplicates.
+	Networks []string
 }
 
 // Compose labels set by docker compose / container-compose.
@@ -82,10 +87,33 @@ type containerInspectRaw struct {
 	Networks NetworksField `json:"networks"`
 }
 
+// networkRefs reads a list of network references, which come as an array of
+// names or as an array of objects with a "network" key. Anything else is
+// ignored: an odd shape must not make the whole container list fail.
+type networkRefs []string
+
+func (r *networkRefs) UnmarshalJSON(data []byte) error {
+	var names []string
+	if err := json.Unmarshal(data, &names); err == nil {
+		*r = names
+		return nil
+	}
+	var objs []struct {
+		Network string `json:"network"`
+	}
+	if err := json.Unmarshal(data, &objs); err == nil {
+		for _, o := range objs {
+			*r = append(*r, o.Network)
+		}
+	}
+	return nil
+}
+
 type listEntryRaw struct {
 	Status struct {
-		State       string `json:"state"`
-		StartedDate string `json:"startedDate"`
+		State       string      `json:"state"`
+		StartedDate string      `json:"startedDate"`
+		Networks    networkRefs `json:"networks"`
 	} `json:"status"`
 	Configuration struct {
 		ID     string            `json:"id"`
@@ -93,7 +121,8 @@ type listEntryRaw struct {
 		Image  struct {
 			Reference string `json:"reference"`
 		} `json:"image"`
-		Mounts []struct {
+		Networks networkRefs `json:"networks"`
+		Mounts   []struct {
 			Type struct {
 				Volume *struct {
 					Name string `json:"name"`
@@ -119,6 +148,23 @@ func volumeNames(e listEntryRaw) []string {
 	return names
 }
 
+// networkNames returns the networks the container references: the configured
+// ones first, then the ones only seen in the live status, without duplicates.
+func networkNames(e listEntryRaw) []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, list := range []networkRefs{e.Configuration.Networks, e.Status.Networks} {
+		for _, n := range list {
+			if n == "" || seen[n] {
+				continue
+			}
+			seen[n] = true
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
 // ParseList parses the output of `container list --all --format json`.
 func ParseList(data []byte) ([]Container, error) {
 	var entries []listEntryRaw
@@ -137,6 +183,7 @@ func ParseList(data []byte) ([]Container, error) {
 			Project:   e.Configuration.Labels[labelComposeProject],
 			Service:   e.Configuration.Labels[labelComposeService],
 			Volumes:   volumeNames(e),
+			Networks:  networkNames(e),
 		}
 		// a service name without a project is not a compose group
 		if c.Project != "" && c.Service != "" {

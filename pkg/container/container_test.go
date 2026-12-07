@@ -107,3 +107,51 @@ func TestGetConfigRejectsUnsafeIDsWithoutRunningTheCLI(t *testing.T) {
 		}
 	}
 }
+
+func entryWithNetworks(cfg, status string) string {
+	s := `{"status":{"state":"running","startedDate":"s"`
+	if status != "" {
+		s += `,"networks":` + status
+	}
+	s += `},"configuration":{"id":"c1","labels":{},"image":{"reference":"img"}`
+	if cfg != "" {
+		s += `,"networks":` + cfg
+	}
+	return s + `}}`
+}
+
+func TestParseListNetworks(t *testing.T) {
+	cases := []struct {
+		name, cfg, status string
+		want              []string
+	}{
+		{"none", ``, ``, nil},
+		{"config objects", `[{"network":"default","options":{"hostname":"a"}}]`, ``, []string{"default"}},
+		{"config strings", `["a","b"]`, ``, []string{"a", "b"}},
+		{"status only", ``, `[{"network":"s1","ipv4Address":"10.0.0.2/24"}]`, []string{"s1"}},
+		{"union config first", `[{"network":"b"}]`, `[{"network":"a"},{"network":"b"}]`, []string{"b", "a"}},
+		{"duplicates removed", `[{"network":"x"},{"network":"x"}]`, `[{"network":"x"}]`, []string{"x"}},
+		{"empty names ignored", `[{"network":""}]`, `[{"hostname":"h"}]`, nil},
+	}
+	for _, c := range cases {
+		cs, err := ParseList([]byte("[" + entryWithNetworks(c.cfg, c.status) + "]"))
+		if err != nil || len(cs) != 1 {
+			t.Fatalf("%s: err=%v cs=%v", c.name, err, cs)
+		}
+		if !reflect.DeepEqual(cs[0].Networks, c.want) {
+			t.Errorf("%s: Networks = %#v, want %#v", c.name, cs[0].Networks, c.want)
+		}
+	}
+}
+
+func TestParseListNetworksKeepOtherFields(t *testing.T) {
+	in := `[` + entryWithNetworks(`[{"network":"n"}]`, `[{"network":"n"}]`) + `]`
+	cs, err := ParseList([]byte(in))
+	if err != nil || len(cs) != 1 {
+		t.Fatal(err)
+	}
+	c := cs[0]
+	if c.ID != "c1" || c.State != "running" || c.Image != "img" || c.StartedAt != "s" || len(c.Volumes) != 0 {
+		t.Errorf("container = %+v", c)
+	}
+}
