@@ -23,6 +23,7 @@ import (
 	container "lazycontainer/pkg/container"
 	image "lazycontainer/pkg/image"
 	network "lazycontainer/pkg/network"
+	termui "lazycontainer/pkg/termui"
 	volume "lazycontainer/pkg/volume"
 )
 
@@ -1856,7 +1857,7 @@ func (m model) View() string {
 				break
 			}
 			logs := m.logsView()
-			bar := scrollbar(m.logsViewport.Height, m.logsViewport.TotalLineCount(), m.logsViewport.YOffset)
+			bar := termui.Scrollbar(m.logsViewport.Height, m.logsViewport.TotalLineCount(), m.logsViewport.YOffset)
 			content = lipgloss.JoinHorizontal(lipgloss.Top, logs, bar)
 		case containerConfigTab:
 			content = m.configView(max(1, rightWidth-6))
@@ -1912,12 +1913,12 @@ func (m model) statsView(width int) string {
 	}
 
 	lines := []string{
-		label.Render("CPU") + progressBar(s.CPUUtilization, barWidth) + fmt.Sprintf(" %5.1f%%", s.CPUPercent()),
-		label.Render("Memory") + progressBar(memFrac, barWidth) + fmt.Sprintf(" %5.1f%%", memFrac*100),
-		label.Render("") + fmt.Sprintf("%s / %s", formatBytes(s.MemoryUsageBytes), formatBytes(s.MemoryLimitBytes)),
+		label.Render("CPU") + termui.ProgressBar(s.CPUUtilization, barWidth) + fmt.Sprintf(" %5.1f%%", s.CPUPercent()),
+		label.Render("Memory") + termui.ProgressBar(memFrac, barWidth) + fmt.Sprintf(" %5.1f%%", memFrac*100),
+		label.Render("") + fmt.Sprintf("%s / %s", termui.FormatBytes(s.MemoryUsageBytes), termui.FormatBytes(s.MemoryLimitBytes)),
 		"",
-		label.Render("Network") + fmt.Sprintf("↓ %s   ↑ %s", formatBytes(s.NetworkRxBytes), formatBytes(s.NetworkTxBytes)),
-		label.Render("Disk") + fmt.Sprintf("read %s   write %s", formatBytes(s.BlockReadBytes), formatBytes(s.BlockWriteBytes)),
+		label.Render("Network") + fmt.Sprintf("↓ %s   ↑ %s", termui.FormatBytes(s.NetworkRxBytes), termui.FormatBytes(s.NetworkTxBytes)),
+		label.Render("Disk") + fmt.Sprintf("read %s   write %s", termui.FormatBytes(s.BlockReadBytes), termui.FormatBytes(s.BlockWriteBytes)),
 		label.Render("Procs") + fmt.Sprintf("%d", s.NumProcesses),
 		"",
 	}
@@ -1927,37 +1928,6 @@ func (m model) statsView(width int) string {
 		lines = append(lines, label.Render("")+"live")
 	}
 	return strings.Join(lines, "\n")
-}
-
-// progressBar renders frac (0..1, clamped) as a bar of the given width. The
-// color goes green, yellow, red as the value grows.
-func progressBar(frac float64, width int) string {
-	frac = min(max(frac, 0), 1)
-	filled := int(frac*float64(width) + 0.5)
-	color := "42"
-	switch {
-	case frac >= 0.85:
-		color = "196"
-	case frac >= 0.6:
-		color = "220"
-	}
-	on := lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Render(strings.Repeat("█", filled))
-	off := lipgloss.NewStyle().Foreground(lipgloss.Color("238")).Render(strings.Repeat("░", width-filled))
-	return on + off
-}
-
-// formatBytes renders a byte count with binary units (KiB, MiB, ...).
-func formatBytes(b uint64) string {
-	const unit = 1024
-	if b < unit {
-		return fmt.Sprintf("%d B", b)
-	}
-	v, exp := float64(b)/unit, 0
-	for v >= unit && exp < 3 {
-		v /= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %ciB", v, "KMGT"[exp])
 }
 
 func (m model) containerTabs() string {
@@ -2128,35 +2098,6 @@ func placeModal(width, height int, content string) string {
 		Render(content)
 	placed := lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
 	return lipgloss.NewStyle().MaxWidth(width).MaxHeight(height).Render(placed)
-}
-
-// scrollbar renders a one-column vertical scrollbar of the given height. The
-// thumb size is proportional to the visible part of the content and its
-// position follows the scroll offset.
-func scrollbar(height, total, offset int) string {
-	if height < 1 {
-		return ""
-	}
-	track := lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
-	thumb := lipgloss.NewStyle().Foreground(lipgloss.Color("57"))
-
-	thumbSize, thumbPos := height, 0
-	if total > height {
-		thumbSize = max(1, height*height/total)
-		maxOffset := total - height
-		offset = min(max(offset, 0), maxOffset)
-		thumbPos = (offset*(height-thumbSize) + maxOffset/2) / maxOffset
-	}
-
-	lines := make([]string, height)
-	for i := range lines {
-		if i >= thumbPos && i < thumbPos+thumbSize {
-			lines[i] = thumb.Render("█")
-		} else {
-			lines[i] = track.Render("│")
-		}
-	}
-	return strings.Join(lines, "\n")
 }
 
 // --- dangling images ---
@@ -3032,7 +2973,7 @@ func volumeDetails(v volume.Volume, containers []container.Container) string {
 		"Status: " + status,
 		"Driver: " + v.Driver,
 		"Format: " + v.Format,
-		"Capacity: " + formatBytes(v.CapacityBytes) + " (provisioned, not used space)",
+		"Capacity: " + termui.FormatBytes(v.CapacityBytes) + " (provisioned, not used space)",
 		"Created: " + created,
 		"Mount source: " + v.Source,
 	}
@@ -4079,116 +4020,8 @@ func (m model) configView(width int) string {
 	end := min(top+h, len(m.cfgRows))
 	w := m.cfgViewport.Width
 	text := lipgloss.NewStyle().Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(strings.Join(m.cfgRows[top:end], "\n"))
-	bar := scrollbar(h, len(m.cfgRows), m.cfgViewport.YOffset)
+	bar := termui.Scrollbar(h, len(m.cfgRows), m.cfgViewport.YOffset)
 	return lipgloss.JoinHorizontal(lipgloss.Top, text, bar)
-}
-
-// JSON syntax colors (256-color palette).
-const (
-	jsonKeyColor     = "75"
-	jsonStringColor  = "114"
-	jsonNumberColor  = "180"
-	jsonLiteralColor = "203"
-	jsonPunctColor   = "240"
-)
-
-// jsonSpan is a run of one line with one color ("" = unstyled).
-type jsonSpan struct {
-	text  string
-	color string
-}
-
-// jsonSpans splits one line of indented JSON into colored runs. The runs
-// always concatenate back to the exact input, whatever it contains.
-func jsonSpans(line string) []jsonSpan {
-	var spans []jsonSpan
-	add := func(text, color string) {
-		if text == "" {
-			return
-		}
-		if n := len(spans); n > 0 && spans[n-1].color == "" && color == "" {
-			spans[n-1].text += text // merge neighbouring plain runs
-			return
-		}
-		spans = append(spans, jsonSpan{text, color})
-	}
-	for i := 0; i < len(line); {
-		c := line[i]
-		switch {
-		case c == '"':
-			j := i + 1
-			for j < len(line) && line[j] != '"' {
-				if line[j] == '\\' && j+1 < len(line) {
-					j++
-				}
-				j++
-			}
-			j = min(j+1, len(line))
-			color := jsonStringColor
-			if rest := strings.TrimLeft(line[j:], " "); strings.HasPrefix(rest, ":") {
-				color = jsonKeyColor
-			}
-			add(line[i:j], color)
-			i = j
-		case strings.IndexByte("{}[],:", c) >= 0:
-			add(line[i:i+1], jsonPunctColor)
-			i++
-		case c == '-' || (c >= '0' && c <= '9'):
-			j := i + 1
-			for j < len(line) && strings.IndexByte("0123456789+-.eE", line[j]) >= 0 {
-				j++
-			}
-			add(line[i:j], jsonNumberColor)
-			i = j
-		case c >= 'a' && c <= 'z':
-			j := i + 1
-			for j < len(line) && line[j] >= 'a' && line[j] <= 'z' {
-				j++
-			}
-			word := line[i:j]
-			if word == "true" || word == "false" || word == "null" {
-				add(word, jsonLiteralColor)
-			} else {
-				add(word, "")
-			}
-			i = j
-		default:
-			j := i + 1
-			for j < len(line) && !strings.ContainsRune("\"{}[],:-0123456789abcdefghijklmnopqrstuvwxyz", rune(line[j])) {
-				j++
-			}
-			add(line[i:j], "")
-			i = j
-		}
-	}
-	return spans
-}
-
-// renderSpans draws the part [from,to) (byte offsets of the plain line) of
-// the spans, each run in its own color.
-func renderSpans(spans []jsonSpan, from, to int) string {
-	var b strings.Builder
-	pos := 0
-	for _, sp := range spans {
-		a, z := max(from, pos), min(to, pos+len(sp.text))
-		pos += len(sp.text)
-		if a >= z {
-			continue
-		}
-		piece := sp.text[a-(pos-len(sp.text)) : z-(pos-len(sp.text))]
-		if sp.color == "" {
-			b.WriteString(piece)
-		} else {
-			b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(sp.color)).Render(piece))
-		}
-	}
-	return b.String()
-}
-
-// colorizeJSONLine colors one line of indented JSON. Stripping the ANSI codes
-// gives back the line unchanged.
-func colorizeJSONLine(line string) string {
-	return renderSpans(jsonSpans(line), 0, len(line))
 }
 
 // wrapJSONLine hard-wraps a JSON line to width cells and colors every row. The
@@ -4197,16 +4030,16 @@ func colorizeJSONLine(line string) string {
 func wrapJSONLine(line string, width int) []string {
 	parts := wrapRows(line, width)
 	rows := make([]string, len(parts))
-	spans := jsonSpans(line)
+	spans := termui.JSONSpans(line)
 	pos := 0
 	for i, p := range parts {
 		if !strings.HasPrefix(line[pos:], p.plain) {
 			for j, q := range parts { // not a plain cut: color each row on its own
-				rows[j] = colorizeJSONLine(q.plain)
+				rows[j] = termui.ColorizeJSONLine(q.plain)
 			}
 			return rows
 		}
-		rows[i] = renderSpans(spans, pos, pos+len(p.plain))
+		rows[i] = termui.RenderSpans(spans, pos, pos+len(p.plain))
 		pos += len(p.plain)
 	}
 	return rows

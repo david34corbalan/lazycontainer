@@ -17,6 +17,7 @@ lazycontainer is a terminal UI (Go, Bubbletea) that lists and inspects Apple `co
 - `pkg/volume/volume.go`: same for volumes (`ParseList`, `ListAll`, `Delete`).
 - `pkg/network/network.go`: read-only networks (`ParseList`, `ListAll`); there is no create/delete/prune on purpose.
 - `pkg/util/utils.go`: placeholder.
+- `pkg/termui/`: pure rendering helpers with no model dependency, unit-tested there (`render.go`: `FormatBytes`, `ProgressBar`, `Scrollbar`; `json.go`: JSON span coloring, `ColorizeJSONLine`). Helpers built on `logRow` (`wrapRows`, `wrapJSONLine`, selection/highlight) stay in `cmd/main.go` on purpose.
 
 ## UI conventions
 
