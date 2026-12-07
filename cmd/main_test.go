@@ -101,6 +101,9 @@ func newTestModel() model {
 		imageTable:      table.New(table.WithColumns(cols)),
 		containerTab:    containerInfoTab,
 		logsViewport:    viewport.New(10, 10),
+		// stats never run the CLI in tests; answers come from fakes
+		getStats:   func(string) (container.Stats, error) { return container.Stats{}, container.ErrNotRunning },
+		statsRetry: time.Nanosecond, // a retry tick fires at once: tests never sleep
 	}
 	m.resize(120, 40)
 	return m
@@ -363,8 +366,15 @@ func TestStatsSurviveContainerRestart(t *testing.T) {
 
 func TestStatsNeverShowOtherContainersNumbers(t *testing.T) {
 	m := statsModel()
-	m.stats, m.statsID, m.hasStats = container.Stats{CPUUtilization: 0.9, MemoryLimitBytes: 1}, "other", true
-	next, _ := m.Update(statsMsg{gen: 1, id: "web", err: container.ErrNotRunning})
+	m.setContainers([]container.Container{
+		{ID: "web", Name: "web", State: "running", Image: "img"},
+		{ID: "other", Name: "other", State: "running", Image: "img"},
+	})
+	m = selectNamed(m, "web")
+	// the cache holds a good sample of ANOTHER container only
+	next, _ := m.Update(statsMsg{gen: 1, id: "other", stats: container.Stats{CPUUtilization: 0.9, MemoryLimitBytes: 1}})
+	m = next.(model)
+	next, _ = m.Update(statsMsg{gen: 1, id: "web", err: container.ErrNotRunning})
 	out := next.(model).View()
 	if strings.Contains(out, "90.0%") {
 		t.Error("showing another container's last sample")
@@ -7228,5 +7238,297 @@ func TestKeepCursor(t *testing.T) {
 		if got := keepCursor(c.names, c.prev, c.hadPrev, c.idx); got != c.want {
 			t.Errorf("%s: keepCursor = %d, want %d", c.name, got, c.want)
 		}
+	}
+}
+
+// fakeStatsCLI answers getStats from a table and records every call, so the
+// stats loop is driven without the real CLI and without sleeping.
+type fakeStatsCLI struct {
+	calls []string
+	res   map[string]fakeStatsRes
+}
+
+type fakeStatsRes struct {
+	stats container.Stats
+	err   error
+}
+
+func (f *fakeStatsCLI) get(id string) (container.Stats, error) {
+	f.calls = append(f.calls, id)
+	r := f.res[id]
+	return r.stats, r.err
+}
+
+func goodStats(id string, cpu float64, memGiB uint64) container.Stats {
+	return container.Stats{ID: id, CPUUtilization: cpu, MemoryUsageBytes: memGiB << 30, MemoryLimitBytes: 8 << 30}
+}
+
+// statsLoopModel is a model showing the Stats tab of the first id, with a
+// fake CLI and a fake clock (*clock moves only when the test says so).
+func statsLoopModel(ids ...string) (model, *fakeStatsCLI, *time.Time) {
+	m := newTestModel()
+	var cs []container.Container
+	for _, id := range ids {
+		cs = append(cs, container.Container{ID: id, Name: id, State: "running", Image: "img"})
+	}
+	m.setContainers(cs)
+	m.containerTab = containerStatsTab
+	m.source = paneContainers
+	f := &fakeStatsCLI{res: map[string]fakeStatsRes{}}
+	m.getStats = f.get
+	clock := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return clock }
+	return m, f, &clock
+}
+
+// drain runs a command (and the commands of a batch) and returns the messages.
+func drain(cmd tea.Cmd) []tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	if b, ok := msg.(tea.BatchMsg); ok {
+		var out []tea.Msg
+		for _, c := range b {
+			out = append(out, drain(c)...)
+		}
+		return out
+	}
+	if msg == nil {
+		return nil
+	}
+	return []tea.Msg{msg}
+}
+
+// statsMsgs keeps the stats messages (answers and retry ticks) of msgs.
+func statsMsgs(msgs []tea.Msg) []tea.Msg {
+	var out []tea.Msg
+	for _, x := range msgs {
+		switch x.(type) {
+		case statsMsg, statsTickMsg:
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// feedStats sends msgs through Update and returns the model and the stats messages
+// that the resulting commands produce (one round only).
+func feedStats(m model, msgs []tea.Msg) (model, []tea.Msg) {
+	var next []tea.Msg
+	for _, x := range msgs {
+		n, cmd := m.Update(x)
+		m = n.(model)
+		next = append(next, statsMsgs(drain(cmd))...)
+	}
+	return m, next
+}
+
+func TestStatsGoodSampleFetchesNextImmediately(t *testing.T) {
+	m, f, _ := statsLoopModel("web")
+	f.res["web"] = fakeStatsRes{stats: goodStats("web", 0.5, 1)}
+
+	msgs := statsMsgs(drain(m.startStats()))
+	if len(msgs) != 1 || len(f.calls) != 1 {
+		t.Fatalf("start: msgs=%v calls=%v, want one request", msgs, f.calls)
+	}
+	// the answer's command must be the next fetch, not a pause
+	n, cmd := m.Update(msgs[0])
+	m = n.(model)
+	if len(f.calls) != 1 {
+		t.Fatalf("a second request started before the command ran: %v", f.calls)
+	}
+	next := statsMsgs(drain(cmd))
+	if len(next) != 1 {
+		t.Fatalf("one command, one message expected, got %v", next)
+	}
+	if _, ok := next[0].(statsMsg); !ok {
+		t.Errorf("after a good sample the next message is %T, want statsMsg (immediate fetch)", next[0])
+	}
+	if len(f.calls) != 2 {
+		t.Errorf("fetch calls after a good sample = %d, want 2 (immediate next sample)", len(f.calls))
+	}
+}
+
+func TestStatsFailureKeepsRetryDelayAndRecovers(t *testing.T) {
+	for name, fail := range map[string]error{
+		"not running":   container.ErrNotRunning,
+		"generic error": errors.New("boom"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, f, _ := statsLoopModel("web")
+			f.res["web"] = fakeStatsRes{err: fail}
+			msgs := statsMsgs(drain(m.startStats()))
+			calls := len(f.calls)
+			var next []tea.Msg
+			m, next = feedStats(m, msgs)
+			if len(next) != 1 {
+				t.Fatalf("messages after a failed sample: %v", next)
+			}
+			if _, ok := next[0].(statsTickMsg); !ok {
+				t.Errorf("after a failed sample the next message is %T, want statsTickMsg (hot-loop guard)", next[0])
+			}
+			if len(f.calls) != calls {
+				t.Errorf("a failed sample must not fetch again at once: calls %d -> %d", calls, len(f.calls))
+			}
+			// the container comes back: tick -> fetch -> good sample -> live
+			f.res["web"] = fakeStatsRes{stats: goodStats("web", 0.5, 1)}
+			m, next = feedStats(m, next)
+			if len(next) != 1 {
+				t.Fatalf("tick must start exactly one fetch, got %v", next)
+			}
+			if _, ok := next[0].(statsMsg); !ok {
+				t.Fatalf("tick produced %T, want statsMsg", next[0])
+			}
+			m, _ = feedStats(m, next)
+			out := m.View()
+			if !strings.Contains(out, "live") || !strings.Contains(out, "50.0%") || strings.Contains(out, "waiting for it") {
+				t.Errorf("did not recover:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestStatsCacheShownInstantlyWhenComingBack(t *testing.T) {
+	m, f, _ := statsLoopModel("a", "b")
+	f.res["a"] = fakeStatsRes{stats: goodStats("a", 0.25, 1)}
+	f.res["b"] = fakeStatsRes{stats: goodStats("b", 0.75, 3)}
+	m = selectNamed(m, "a")
+
+	// sample A
+	m, _ = feedStats(m, statsMsgs(drain(m.startStats())))
+	if out := m.View(); !strings.Contains(out, "25.0%") || !strings.Contains(out, "live") {
+		t.Fatalf("A not live:\n%s", out)
+	}
+
+	// A -> B: no cache for B yet
+	n, cmd := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = n.(model)
+	if selectedName(m) != "b" {
+		t.Fatalf("selected %s, want b", selectedName(m))
+	}
+	out := m.View()
+	if !strings.Contains(out, "Loading stats") || strings.Contains(out, "25.0%") {
+		t.Errorf("B without cache must show Loading and never A's numbers:\n%s", out)
+	}
+	m, _ = feedStats(m, statsMsgs(drain(cmd)))
+	if out := m.View(); !strings.Contains(out, "75.0%") || strings.Contains(out, "25.0%") {
+		t.Errorf("B view wrong:\n%s", out)
+	}
+
+	// B -> A: cached numbers at once, marked as updating, and a fetch for A
+	f.calls = nil
+	n, cmd = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m = n.(model)
+	out = m.View()
+	if strings.Contains(out, "Loading stats") || !strings.Contains(out, "25.0%") || !strings.Contains(out, "updating") {
+		t.Errorf("back on A: want cached numbers + updating marker at once:\n%s", out)
+	}
+	if strings.Contains(out, "75.0%") {
+		t.Errorf("B's numbers under A:\n%s", out)
+	}
+	answers := statsMsgs(drain(cmd))
+	if len(f.calls) != 1 || f.calls[0] != "a" {
+		t.Errorf("fetches on return = %v, want one for a", f.calls)
+	}
+	m, _ = feedStats(m, answers)
+	out = m.View()
+	if !strings.Contains(out, "live") || strings.Contains(out, "updating") || !strings.Contains(out, "25.0%") {
+		t.Errorf("after A's fresh answer want live and no marker:\n%s", out)
+	}
+}
+
+func TestStatsAgeUsesInjectedClock(t *testing.T) {
+	m, f, clock := statsLoopModel("web")
+	f.res["web"] = fakeStatsRes{stats: goodStats("web", 0.5, 1)}
+	m, _ = feedStats(m, statsMsgs(drain(m.startStats())))
+
+	*clock = clock.Add(12 * time.Second)
+	m.startStats() // e.g. coming back to the tab: fetch pending, nothing answered yet
+	out := m.View()
+	if !strings.Contains(out, "updating") || !strings.Contains(out, "12s ago") || !strings.Contains(out, "50.0%") {
+		t.Errorf("cached sample marker:\n%s", out)
+	}
+
+	// older than 10 s and the container is not running: notice + age + numbers
+	*clock = clock.Add(18 * time.Second)
+	n, _ := m.Update(statsMsg{gen: m.statsGen, id: "web", err: container.ErrNotRunning})
+	out = n.(model).View()
+	for _, want := range []string{"Container not running, waiting for it...", "showing last sample", "30s ago", "50.0%"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("notice missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "updating") || strings.Contains(out, "live") {
+		t.Errorf("notice must replace the footer:\n%s", out)
+	}
+}
+
+func TestStatsCacheIsBounded(t *testing.T) {
+	m, _, _ := statsLoopModel("a", "b", "c")
+	m = selectNamed(m, "a")
+	m.statsGen = 1
+	for _, id := range []string{"a", "b", "c"} {
+		m, _ = feedStats(m, []tea.Msg{statsMsg{gen: 1, id: id, stats: goodStats(id, 0.1, 1)}})
+	}
+	if len(m.statsCache) != 3 {
+		t.Fatalf("cache len = %d, want 3", len(m.statsCache))
+	}
+	// an answer for a container that is not in the list is not stored
+	m, _ = feedStats(m, []tea.Msg{statsMsg{gen: 1, id: "ghost", stats: goodStats("ghost", 0.1, 1)}})
+	if _, ok := m.statsCache["ghost"]; ok || len(m.statsCache) != 3 {
+		t.Errorf("unknown container cached: %v", m.statsCache)
+	}
+	m.setContainers([]container.Container{{ID: "a", Name: "a", State: "running", Image: "img"}})
+	if _, ok := m.statsCache["a"]; !ok || len(m.statsCache) != 1 {
+		t.Errorf("cache after shrinking the list = %v, want only a", m.statsCache)
+	}
+}
+
+func TestStatsStaleAndHiddenAnswersAreIgnored(t *testing.T) {
+	m, f, _ := statsLoopModel("web")
+	f.res["web"] = fakeStatsRes{stats: goodStats("web", 0.5, 1)}
+	m.statsGen = 3
+
+	n, cmd := m.Update(statsMsg{gen: 2, id: "web", stats: goodStats("web", 0.9, 1)})
+	m = n.(model)
+	if cmd != nil || len(m.statsCache) != 0 || len(f.calls) != 0 {
+		t.Errorf("stale answer: cmd=%v cache=%v calls=%v", cmd != nil, m.statsCache, f.calls)
+	}
+
+	m.containerTab = containerInfoTab
+	n, cmd = m.Update(statsMsg{gen: 3, id: "web", stats: goodStats("web", 0.5, 1)})
+	if cmd != nil || len(f.calls) != 0 {
+		t.Errorf("hidden tab must not issue a fetch: cmd=%v calls=%v", cmd != nil, f.calls)
+	}
+	n, cmd = n.Update(statsMsg{gen: 3, id: "web", err: container.ErrNotRunning})
+	if cmd != nil {
+		t.Error("hidden tab must not schedule a retry either")
+	}
+}
+
+func TestStatsViewKeepsTerminalSize(t *testing.T) {
+	sizes := [][2]int{{40, 10}, {80, 24}, {120, 40}, {200, 60}}
+	for _, sz := range sizes {
+		w, h := sz[0], sz[1]
+		m, f, clock := statsLoopModel("a", "b")
+		f.res["a"] = fakeStatsRes{stats: goodStats("a", 0.25, 1)}
+		n, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+		m = selectNamed(n.(model), "a")
+		check := func(name string) {
+			out := m.View()
+			if lipgloss.Width(out) != w || lipgloss.Height(out) != h {
+				t.Errorf("%dx%d %s: size %dx%d", w, h, name, lipgloss.Width(out), lipgloss.Height(out))
+			}
+		}
+		check("loading")
+		m, _ = feedStats(m, statsMsgs(drain(m.startStats())))
+		check("live")
+		*clock = clock.Add(15 * time.Second)
+		m.startStats()
+		check("cached/updating")
+		n, _ = m.Update(statsMsg{gen: m.statsGen, id: "a", err: container.ErrNotRunning})
+		m = n.(model)
+		check("notice")
 	}
 }

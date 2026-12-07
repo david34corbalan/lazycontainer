@@ -144,11 +144,32 @@ type model struct {
 	focus  pane
 	source pane
 
-	stats    container.Stats
-	statsID  string
-	statsErr error
-	hasStats bool // stats holds a good sample of statsID
-	statsGen int
+	statsGen int // bumped to replace the stats loop (see startStats)
+
+	// getStats runs the CLI and now is the clock (both replaced in tests);
+	// statsRetry overrides statsInterval (tests). statsCache holds what is
+	// known about the stats of each listed container, keyed by ID. It is
+	// copy-on-write (like collapsed) and in memory only.
+	getStats   func(id string) (container.Stats, error)
+	now        func() time.Time
+	statsRetry time.Duration
+	statsCache map[string]statsEntry
+}
+
+// statsEntry is what is known about the stats of one container.
+type statsEntry struct {
+	stats container.Stats // last good sample, valid when has
+	has   bool
+	at    time.Time // when stats was taken (m.now)
+	gen   int       // statsGen of the answer that brought stats
+	err   error     // error of the latest answer, nil after a good one
+}
+
+func (m model) clock() time.Time {
+	if m.now == nil {
+		return time.Now()
+	}
+	return m.now()
 }
 
 // logsPanel is the state of the live logs: the open stream, its lines, the
@@ -634,9 +655,12 @@ func (m model) logsView() string {
 	return lipgloss.NewStyle().Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(strings.Join(lines, "\n"))
 }
 
-// statsInterval is the pause between the end of one stats sample and the start
-// of the next. Each sample already takes ~2s in the CLI, so the next one is
-// scheduled when the previous answer arrives: requests never pile up.
+// statsInterval is the retry delay after a stats answer that is NOT a good
+// sample (container not running, or an error): the CLI answers `[]` in ~15ms
+// then, so retrying at once would spawn processes in a hot loop. After a good
+// sample there is no pause: the CLI itself takes ~2.2s (a fixed 2s CPU window),
+// and the next request is issued from the answer of the previous one, so only
+// one is ever in flight.
 const statsInterval = time.Second
 
 type statsTickMsg struct{ gen int }
@@ -648,8 +672,12 @@ type statsMsg struct {
 	err   error
 }
 
-func statsTick(gen int) tea.Cmd {
-	return tea.Tick(statsInterval, func(time.Time) tea.Msg { return statsTickMsg{gen} })
+func (m model) statsTick(gen int) tea.Cmd {
+	d := statsInterval
+	if m.statsRetry > 0 {
+		d = m.statsRetry
+	}
+	return tea.Tick(d, func(time.Time) tea.Msg { return statsTickMsg{gen} })
 }
 
 // statsActive reports whether the stats tab is currently visible.
@@ -662,9 +690,12 @@ func (m model) fetchStatsCmd() tea.Cmd {
 	if !ok {
 		return nil
 	}
-	id, gen := c.ID, m.statsGen
+	if m.getStats == nil {
+		return nil
+	}
+	id, gen, get := c.ID, m.statsGen, m.getStats
 	return func() tea.Msg {
-		s, err := container.GetStats(id)
+		s, err := get(id)
 		return statsMsg{gen: gen, id: id, stats: s, err: err}
 	}
 }
@@ -975,6 +1006,7 @@ func (m *model) setContainers(containers []container.Container) {
 		prevHeader, onHeader = m.rows[i].group, true
 	}
 	m.containers = containers
+	m.pruneStatsCache()
 	m.refreshVolumeRows() // in-use state follows the containers
 	m.refreshNetworkRows()
 	var tableRows []table.Row
@@ -1300,23 +1332,65 @@ func (m *model) onLogChunk(msg logChunkMsg) tea.Cmd {
 	return waitLogs(m.stream)
 }
 
-// onStats stores a stats sample and schedules the next one while the tab is
-// visible.
+// onStats stores a stats answer in the per-container cache and schedules the
+// next request while the tab is visible: at once after a good sample (the CLI
+// is the pace), after statsInterval otherwise (no hot loop while it is down).
 func (m *model) onStats(msg statsMsg) tea.Cmd {
 	if msg.gen != m.statsGen {
 		return nil // answer of a loop that was replaced
 	}
-	if msg.err == nil {
-		m.stats, m.statsID, m.hasStats = msg.stats, msg.id, true
-	} else if msg.id != m.statsID {
-		m.hasStats = false // never show another container's numbers
-		m.statsID = msg.id
+	if m.containerIndex(msg.id) >= 0 {
+		cache := make(map[string]statsEntry, len(m.statsCache)+1)
+		for k, v := range m.statsCache {
+			cache[k] = v
+		}
+		e := cache[msg.id]
+		e.err = msg.err
+		if msg.err == nil {
+			e.stats, e.has, e.at, e.gen = msg.stats, true, m.clock(), msg.gen
+		}
+		cache[msg.id] = e
+		m.statsCache = cache
 	}
-	m.statsErr = msg.err
 	if !m.statsActive() {
 		return nil
 	}
-	return statsTick(msg.gen)
+	if msg.err != nil {
+		return m.statsTick(msg.gen)
+	}
+	return m.fetchStatsCmd()
+}
+
+// containerIndex returns the index of the container with that ID, or -1.
+func (m model) containerIndex(id string) int {
+	for i, c := range m.containers {
+		if c.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// pruneStatsCache drops the entries of containers that left the list, so the
+// cache never holds more than len(m.containers) entries.
+func (m *model) pruneStatsCache() {
+	drop := false
+	for id := range m.statsCache {
+		if m.containerIndex(id) < 0 {
+			drop = true
+			break
+		}
+	}
+	if !drop {
+		return
+	}
+	cache := make(map[string]statsEntry, len(m.statsCache))
+	for id, e := range m.statsCache {
+		if m.containerIndex(id) >= 0 {
+			cache[id] = e
+		}
+	}
+	m.statsCache = cache
 }
 
 // onList applies a container list answer and schedules the next tick.
@@ -1931,25 +2005,34 @@ func (m model) statsView(width int) string {
 	if !ok {
 		return "No container selected"
 	}
-	if m.statsID != c.ID {
+	e, known := m.statsCache[c.ID]
+	if !known {
 		return "Loading stats..."
 	}
 	// while the container is stopped or restarting the CLI has no samples.
 	// Keep the last numbers on screen (dimmed notice) and keep polling, so the
 	// stats come back by themselves.
-	notice := ""
-	if m.statsErr != nil {
-		msg := "Stats unavailable: " + m.statsErr.Error()
-		if errors.Is(m.statsErr, container.ErrNotRunning) {
+	warn := lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	age := ""
+	if e.has {
+		age = formatAge(m.clock().Sub(e.at))
+	}
+	footer := "live"
+	if e.err != nil {
+		msg := "Stats unavailable: " + e.err.Error()
+		if errors.Is(e.err, container.ErrNotRunning) {
 			msg = "Container not running, waiting for it..."
 		}
-		if !m.hasStats {
+		if !e.has {
 			return msg
 		}
-		notice = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(msg + " (showing last sample)")
+		footer = warn.Render(msg + " (showing last sample, " + age + ")")
+	} else if e.gen != m.statsGen {
+		// cached sample shown while the fresh one is on its way
+		footer = warn.Render("updating... (sample " + age + ")")
 	}
 
-	s := m.stats
+	s := e.stats
 	barWidth := min(max(width-16, 10), 40)
 	label := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Width(8)
 
@@ -1968,12 +2051,22 @@ func (m model) statsView(width int) string {
 		label.Render("Procs") + fmt.Sprintf("%d", s.NumProcesses),
 		"",
 	}
-	if notice != "" {
-		lines = append(lines, notice)
-	} else {
-		lines = append(lines, label.Render("")+"live")
+	if footer == "live" {
+		footer = label.Render("") + footer
 	}
+	lines = append(lines, footer)
 	return strings.Join(lines, "\n")
+}
+
+// formatAge renders how old a sample is, e.g. "12s ago".
+func formatAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d >= time.Minute {
+		return fmt.Sprintf("%dm%02ds ago", int(d/time.Minute), int(d%time.Minute/time.Second))
+	}
+	return fmt.Sprintf("%ds ago", int(d/time.Second))
 }
 
 func (m model) containerTabs() string {
@@ -2106,6 +2199,8 @@ func main() {
 		copy:            defaultCopy,
 		getContainer:    container.GetDetails,
 		getConfig:       container.GetConfig,
+		getStats:        container.GetStats,
+		now:             time.Now,
 		cfgViewport:     viewport.New(infoBoxWidth, infoBoxRows),
 		getImage:        image.GetDetails,
 		listImages:      image.ListAll,
