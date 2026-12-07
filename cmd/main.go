@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	container "lazycontainer/pkg/container"
 	image "lazycontainer/pkg/image"
 	network "lazycontainer/pkg/network"
+	termui "lazycontainer/pkg/termui"
 	volume "lazycontainer/pkg/volume"
 )
 
@@ -121,6 +123,7 @@ type model struct {
 	cfgErr      string   // error of the last config load, "" when it worked
 	cfgLines    []string // formatted JSON, one raw line each
 	cfgRows     []string // wrapped and colored rows the viewport scrolls over
+	cfgText     []logRow // the same rows with their plain text and (line, sub): the selectable surface
 	cfgStarts   []int    // first row of each raw line (one extra entry ends the list)
 	cfgWrapW    int      // width cfgRows were wrapped for
 
@@ -128,8 +131,54 @@ type model struct {
 	logsViewport viewport.Model
 
 	// live logs: follow starts the stream (container.FollowLogs, replaceable
-	// in tests); stream is the one currently open, logLines its last lines.
-	follow   followFunc
+	// in tests); the state of the logs lives in the embedded logsPanel.
+	follow followFunc
+	logsPanel
+	copy func(string) error // clipboard (replaceable in tests)
+
+	width  int
+	height int
+
+	menu *menuState // keybindings menu, nil while closed
+
+	// focus is the panel that receives keys. source is the table whose
+	// selection the info panel shows (the info panel itself never changes it).
+	focus  pane
+	source pane
+
+	statsGen int // bumped to replace the stats loop (see startStats)
+
+	// getStats runs the CLI and now is the clock (both replaced in tests);
+	// statsRetry overrides statsInterval (tests). statsCache holds what is
+	// known about the stats of each listed container, keyed by ID. It is
+	// copy-on-write (like collapsed) and in memory only.
+	getStats   func(id string) (container.Stats, error)
+	now        func() time.Time
+	statsRetry time.Duration
+	statsCache map[string]statsEntry
+}
+
+// statsEntry is what is known about the stats of one container.
+type statsEntry struct {
+	stats container.Stats // last good sample, valid when has
+	has   bool
+	at    time.Time // when stats was taken (m.now)
+	gen   int       // statsGen of the answer that brought stats
+	err   error     // error of the latest answer, nil after a good one
+}
+
+func (m model) clock() time.Time {
+	if m.now == nil {
+		return time.Now()
+	}
+	return m.now()
+}
+
+// logsPanel is the state of the live logs: the open stream, its lines, the
+// wrapped rows the viewport scrolls over and the mouse selection. It is
+// embedded in model, so its fields are used as m.logLines, m.stream, ...
+type logsPanel struct {
+	// stream is the one currently open, logLines its last lines.
 	stream   *logStream
 	logGen   int // bumped whenever the stream changes, to drop stale chunks
 	logLines []string
@@ -146,28 +195,17 @@ type model struct {
 	// selection of logs text. Positions name a raw line, a row of its wrap and
 	// a column, so they stay on the same text while lines arrive or the user
 	// scrolls. logSel is set once the mouse moved away from the press cell.
-	copy      func(string) error // clipboard (replaceable in tests)
 	logSel    bool
 	logDrag   bool // the left button is held after a press on the logs text
 	logAnchor logPos
 	logHead   logPos
 	logNotice string
 
-	width  int
-	height int
-
-	menu *menuState // keybindings menu, nil while closed
-
-	// focus is the panel that receives keys. source is the table whose
-	// selection the info panel shows (the info panel itself never changes it).
-	focus  pane
-	source pane
-
-	stats    container.Stats
-	statsID  string
-	statsErr error
-	hasStats bool // stats holds a good sample of statsID
-	statsGen int
+	// selOwner names the surface the selection state belongs to ("config:<id>"
+	// for the Config tab, "logs" or "" otherwise); noticeFor is the surface
+	// that produced logNotice when it was a Config copy ("" for logs).
+	selOwner  string
+	noticeFor string
 }
 
 // logRow is one screen row of a (possibly wrapped) raw log line.
@@ -377,7 +415,7 @@ func (m *model) syncLogs() tea.Cmd {
 	m.logLines, m.logsErr = nil, ""
 	m.logWrap, m.logRows, m.logStarts = nil, nil, nil
 	m.clearSelection()
-	m.logNotice = ""
+	m.logNotice, m.noticeFor = "", ""
 	m.logsViewport.SetContent("")
 
 	follow := m.follow
@@ -495,15 +533,77 @@ func (m *model) renderLogs() {
 func (m *model) clearSelection() {
 	m.logSel, m.logDrag = false, false
 	m.logAnchor, m.logHead = logPos{}, logPos{}
+	m.selOwner = ""
+}
+
+// textSurface is a block of selectable text in the details panel: the rows the
+// viewport scrolls over, where each raw line starts (one extra entry ends the
+// list) and the viewport itself. The logs and the Config tab each have one;
+// every selection helper works on the surface of the active tab. To make
+// another tab selectable, return its surface from surface and surfaceName.
+type textSurface struct {
+	rows   []logRow
+	starts []int
+	vp     *viewport.Model
+}
+
+// surface returns the text surface of the active tab: the Config rows on the
+// Config tab, the logs otherwise.
+func (m *model) surface() textSurface {
+	if m.source == paneContainers && m.containerTab == containerConfigTab {
+		return textSurface{m.cfgText, m.cfgStarts, &m.cfgViewport}
+	}
+	return textSurface{m.logRows, m.logStarts, &m.logsViewport}
+}
+
+// surfaceName identifies what the details panel shows as selectable text:
+// "logs", "config:<container id>" or "" (nothing selectable).
+func (m model) surfaceName() string {
+	switch {
+	case m.logsActive():
+		return "logs"
+	case m.configActive():
+		if c, ok := m.selectedContainer(); ok {
+			return "config:" + c.ID
+		}
+	}
+	return ""
+}
+
+// configActive reports whether the details panel shows the Config tab of a container.
+func (m model) configActive() bool {
+	return m.source == paneContainers && m.containerTab == containerConfigTab
+}
+
+func isConfigSurface(name string) bool { return strings.HasPrefix(name, "config:") }
+
+// selectionLive reports whether the selection state still belongs to the
+// surface on screen: a Config selection needs the same container's Config tab
+// and no menu or confirm on top; a logs selection must not be read as Config positions.
+// Logs selections keep their own rules (stream reopen, trimming, resize).
+func (m model) selectionLive() bool {
+	if isConfigSurface(m.selOwner) {
+		return m.activeModal() == nil && m.surfaceName() == m.selOwner
+	}
+	return !m.configActive()
+}
+
+// syncSelection clears a selection that no longer matches the screen (see
+// selectionLive). The Update wrapper calls it after every message.
+func (m *model) syncSelection() {
+	if (m.logSel || m.logDrag) && !m.selectionLive() {
+		m.clearSelection()
+	}
 }
 
 // rowOf returns the row index of a selection position.
 func (m model) rowOf(p logPos) (int, bool) {
-	if p.line < 0 || p.line+1 >= len(m.logStarts) {
+	starts := m.surface().starts
+	if p.line < 0 || p.line+1 >= len(starts) {
 		return 0, false
 	}
-	r := m.logStarts[p.line] + p.sub
-	if r >= m.logStarts[p.line+1] {
+	r := starts[p.line] + p.sub
+	if r >= starts[p.line+1] {
 		return 0, false
 	}
 	return r, true
@@ -511,7 +611,7 @@ func (m model) rowOf(p logPos) (int, bool) {
 
 // selRange returns the selection as ordered (row, column) ends.
 func (m model) selRange() (r1, c1, r2, c2 int, ok bool) {
-	if !m.logSel {
+	if !m.logSel || !m.selectionLive() {
 		return
 	}
 	a, b := m.logAnchor, m.logHead
@@ -528,63 +628,78 @@ func (m model) logsTextVisible() bool {
 	return m.logsActive() && m.menu == nil && (len(m.logLines) > 0 || m.logsErr != "")
 }
 
-// logOrigin is the screen cell of the first logs cell: left column, panel
-// border (1) and padding (2); border (1) and tab bar (1).
+// configTextVisible reports whether the Config rows are on screen.
+func (m model) configTextVisible() bool {
+	if !m.configActive() || m.menu != nil || m.cfgErr != "" || len(m.cfgText) == 0 {
+		return false
+	}
+	_, ok := m.selectedContainer()
+	return ok
+}
+
+// textVisible reports whether the active tab shows selectable text.
+func (m model) textVisible() bool { return m.logsTextVisible() || m.configTextVisible() }
+
+// logOrigin is the screen cell of the first text cell of the logs or Config:
+// left column, panel border (1) and padding (2); border (1) and tab bar (1).
 func (m model) logOrigin() (x, y int) {
 	leftW, _, _, _ := m.layout()
 	return leftW + 3, 2
 }
 
-// logPosAt maps a screen cell of the logs text to a position.
+// logPosAt maps a screen cell of the text surface to a position.
 func (m model) logPosAt(x, y int) (logPos, bool) {
+	s := m.surface()
 	x0, y0 := m.logOrigin()
 	col, rel := x-x0, y-y0
-	row := m.logsViewport.YOffset + rel
-	if col < 0 || col >= m.logsViewport.Width || rel < 0 || rel >= m.logsViewport.Height || row >= len(m.logRows) {
+	row := s.vp.YOffset + rel
+	if col < 0 || col >= s.vp.Width || rel < 0 || rel >= s.vp.Height || row >= len(s.rows) {
 		return logPos{}, false
 	}
-	return logPos{m.logRows[row].line, m.logRows[row].sub, col}, true
+	return logPos{s.rows[row].line, s.rows[row].sub, col}, true
 }
 
 // dragPos maps a cell to a position while the button is held, clamping to the
-// logs area. Above or below it the viewport scrolls one row per mouse event
+// text area. Above or below it the viewport scrolls one row per mouse event
 // and the position is the first or last visible row.
 func (m *model) dragPos(x, y int, scroll bool) logPos {
+	s := m.surface()
 	x0, y0 := m.logOrigin()
-	h, w := m.logsViewport.Height, m.logsViewport.Width
+	h, w := s.vp.Height, s.vp.Width
 	rel, col := y-y0, min(max(x-x0, 0), w-1)
 	switch {
 	case rel < 0:
 		if scroll {
-			m.logsViewport.ScrollUp(1)
+			s.vp.ScrollUp(1)
 		}
 		rel, col = 0, 0
 	case rel >= h:
 		if scroll {
-			m.logsViewport.ScrollDown(1)
+			s.vp.ScrollDown(1)
 		}
 		rel, col = h-1, w-1
 	}
-	row := m.logsViewport.YOffset + rel
-	if row >= len(m.logRows) {
-		row, col = len(m.logRows)-1, w-1
+	row := s.vp.YOffset + rel
+	if row >= len(s.rows) {
+		row, col = len(s.rows)-1, w-1
 	}
 	row = max(row, 0)
-	if len(m.logRows) == 0 {
+	if len(s.rows) == 0 {
 		return logPos{}
 	}
-	return logPos{m.logRows[row].line, m.logRows[row].sub, col}
+	return logPos{s.rows[row].line, s.rows[row].sub, col}
 }
 
-// logsMouse handles the left button on the logs text: press starts a
-// selection, motion extends it and release copies it.
+// logsMouse handles the left button on the text of the active surface (logs
+// or Config): press starts a selection, motion extends it and release copies it.
 func (m *model) logsMouse(msg tea.MouseMsg) tea.Cmd {
 	switch msg.Action {
 	case tea.MouseActionPress:
 		m.clearSelection()
-		m.logNotice = ""
+		m.logNotice, m.noticeFor = "", ""
 		if pos, ok := m.logPosAt(msg.X, msg.Y); ok {
 			m.logDrag, m.logAnchor, m.logHead = true, pos, pos
+			m.selOwner = m.surfaceName()
 		}
 	case tea.MouseActionMotion:
 		if msg.Button != tea.MouseButtonLeft {
@@ -598,7 +713,10 @@ func (m *model) logsMouse(msg tea.MouseMsg) tea.Cmd {
 		m.logDrag = false
 		m.logSel = m.logHead != m.logAnchor
 		if r1, c1, r2, c2, ok := m.selRange(); ok {
-			if text := selectionText(m.logRows, r1, c1, r2, c2); text != "" {
+			if text := selectionText(m.surface().rows, r1, c1, r2, c2); text != "" {
+				if isConfigSurface(m.selOwner) {
+					m.noticeFor = m.selOwner
+				}
 				return copyCmd(m.copy, text)
 			}
 		}
@@ -606,28 +724,38 @@ func (m *model) logsMouse(msg tea.MouseMsg) tea.Cmd {
 	return nil
 }
 
+// highlightedRows renders the rows [top,end) of a surface with the selection
+// in reverse video.
+func (m model) highlightedRows(rows []logRow, top, end int) []string {
+	r1, c1, r2, c2, sel := m.selRange()
+	lines := make([]string, 0, end-top)
+	for r := top; r < end; r++ {
+		text := rows[r].text
+		if sel && r >= r1 && r <= r2 {
+			if a, b := selCols(rows[r].width, r, r1, c1, r2, c2); a < b {
+				text = highlightRow(text, a, b, rows[r].width)
+			}
+		}
+		lines = append(lines, text)
+	}
+	return lines
+}
+
 // logsView renders the visible rows, with the selection in reverse video.
 func (m model) logsView() string {
 	w, h := m.logsViewport.Width, m.logsViewport.Height
 	top := min(max(m.logsViewport.YOffset, 0), len(m.logRows))
 	end := min(top+h, len(m.logRows))
-	r1, c1, r2, c2, sel := m.selRange()
-	lines := make([]string, 0, end-top)
-	for r := top; r < end; r++ {
-		text := m.logRows[r].text
-		if sel && r >= r1 && r <= r2 {
-			if a, b := selCols(m.logRows[r].width, r, r1, c1, r2, c2); a < b {
-				text = highlightRow(text, a, b, m.logRows[r].width)
-			}
-		}
-		lines = append(lines, text)
-	}
+	lines := m.highlightedRows(m.logRows, top, end)
 	return lipgloss.NewStyle().Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(strings.Join(lines, "\n"))
 }
 
-// statsInterval is the pause between the end of one stats sample and the start
-// of the next. Each sample already takes ~2s in the CLI, so the next one is
-// scheduled when the previous answer arrives: requests never pile up.
+// statsInterval is the retry delay after a stats answer that is NOT a good
+// sample (container not running, or an error): the CLI answers `[]` in ~15ms
+// then, so retrying at once would spawn processes in a hot loop. After a good
+// sample there is no pause: the CLI itself takes ~2.2s (a fixed 2s CPU window),
+// and the next request is issued from the answer of the previous one, so only
+// one is ever in flight.
 const statsInterval = time.Second
 
 type statsTickMsg struct{ gen int }
@@ -639,8 +767,12 @@ type statsMsg struct {
 	err   error
 }
 
-func statsTick(gen int) tea.Cmd {
-	return tea.Tick(statsInterval, func(time.Time) tea.Msg { return statsTickMsg{gen} })
+func (m model) statsTick(gen int) tea.Cmd {
+	d := statsInterval
+	if m.statsRetry > 0 {
+		d = m.statsRetry
+	}
+	return tea.Tick(d, func(time.Time) tea.Msg { return statsTickMsg{gen} })
 }
 
 // statsActive reports whether the stats tab is currently visible.
@@ -653,9 +785,12 @@ func (m model) fetchStatsCmd() tea.Cmd {
 	if !ok {
 		return nil
 	}
-	id, gen := c.ID, m.statsGen
+	if m.getStats == nil {
+		return nil
+	}
+	id, gen, get := c.ID, m.statsGen, m.getStats
 	return func() tea.Msg {
-		s, err := container.GetStats(id)
+		s, err := get(id)
 		return statsMsg{gen: gen, id: id, stats: s, err: err}
 	}
 }
@@ -692,15 +827,15 @@ func (m *model) focusPane(p pane) tea.Cmd {
 }
 
 // navTarget maps a panel-navigation key to the panel it focuses (lazygit
-// style): h/left/shift+tab go to the previous panel, l/right/tab to the next
+// style): h/shift+tab go to the previous panel, l/tab to the next
 // (both wrap), 1/2/3 jump and 0 is the main view (the details panel). esc goes
 // back from the details panel to the panel that feeds it (m.source). ok is
 // false for any other key and for esc outside the details panel.
 func (m model) navTarget(k string) (target pane, ok bool) {
 	switch k {
-	case "h", "left", "shift+tab":
+	case "h", "shift+tab":
 		return (m.focus + paneCount - 1) % paneCount, true
-	case "l", "right", "tab":
+	case "l", "tab":
 		return (m.focus + 1) % paneCount, true
 	case "1":
 		return paneContainers, true
@@ -966,6 +1101,7 @@ func (m *model) setContainers(containers []container.Container) {
 		prevHeader, onHeader = m.rows[i].group, true
 	}
 	m.containers = containers
+	m.pruneStatsCache()
 	m.refreshVolumeRows() // in-use state follows the containers
 	m.refreshNetworkRows()
 	var tableRows []table.Row
@@ -1185,87 +1321,59 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return nm, tea.Batch(cmd, logs, details)
 }
 
+// update routes a message to the handler that owns it:
+//
+//   - tea.KeyMsg: updateKey (modals, menu, global keys, then the focused widget)
+//   - tea.MouseMsg: updateMouse
+//   - everything else (resize, ticks, answers of commands): updateAsync
+//
+// A message updateAsync does not finish (a resize, an unknown type) goes to
+// forwardToFocused, like a key no global handler took.
 func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmd tea.Cmd
+	next, cmd := m.dispatch(msg)
+	if nm, ok := next.(model); ok {
+		nm.syncSelection() // a selection never outlives the text it points at
+		return nm, cmd
+	}
+	return next, cmd
+}
 
+func (m model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		return m.updateKey(msg)
+	case tea.MouseMsg:
+		return m.updateMouse(msg)
+	}
+	next, cmd, done := m.updateAsync(msg)
+	if done {
+		return next, cmd
+	}
+	return next.forwardToFocused(msg)
+}
+
+// updateAsync handles the messages that are not input: window size, answers
+// of commands and ticks. done is false when the message must also reach the
+// focused widget: a resize (applied first) and any type it does not know.
+func (m model) updateAsync(msg tea.Msg) (next model, cmd tea.Cmd, done bool) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.resize(msg.Width, msg.Height)
+		return m, nil, false
 	case logChunkMsg:
-		if msg.gen != m.logGen || m.stream == nil {
-			return m, nil // chunk of a stream that was replaced or closed
-		}
-		m.appendLogs(msg.lines)
-		if msg.done {
-			m.stream.ended = true
-			if msg.err != nil {
-				m.logsErr = "log stream ended: " + msg.err.Error()
-				m.renderLogs()
-			}
-			return m, nil
-		}
-		return m, waitLogs(m.stream)
+		cmd = m.onLogChunk(msg)
 	case detailsMsg:
 		if msg.gen != m.detailsGen || msg.key != m.detailsKey {
-			return m, nil // answer of a request that was replaced
+			return m, nil, true // answer of a request that was replaced
 		}
 		m.applyDetails(msg)
-		return m, nil
 	case statsMsg:
-		if msg.gen != m.statsGen {
-			return m, nil // answer of a loop that was replaced
-		}
-		if msg.err == nil {
-			m.stats, m.statsID, m.hasStats = msg.stats, msg.id, true
-		} else if msg.id != m.statsID {
-			m.hasStats = false // never show another container's numbers
-			m.statsID = msg.id
-		}
-		m.statsErr = msg.err
-		if !m.statsActive() {
-			return m, nil
-		}
-		return m, statsTick(msg.gen)
+		cmd = m.onStats(msg)
 	case statsTickMsg:
 		if msg.gen != m.statsGen || !m.statsActive() {
-			return m, nil
+			return m, nil, true
 		}
-		return m, m.fetchStatsCmd()
-	case tea.MouseMsg:
-		if m.confirm != nil || m.volConfirm != nil {
-			return m, nil
-		}
-		if m.menu != nil {
-			return m.menuMouse(msg)
-		}
-		if m.logDrag && (msg.Action == tea.MouseActionMotion || msg.Action == tea.MouseActionRelease) {
-			return m, m.logsMouse(msg)
-		}
-		m.logDrag = false // a new press or a wheel turn means the drag is over
-		p, ok := m.paneAt(msg.X, msg.Y)
-		if !ok {
-			return m, nil
-		}
-		if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress {
-			if p == paneContainers || p == paneImages {
-				return m, m.clickList(p, msg.X, msg.Y)
-			}
-			cmd = m.focusPane(p)
-			if p == paneInfo && m.logsTextVisible() {
-				return m, tea.Batch(cmd, m.logsMouse(msg))
-			}
-			return m, cmd
-		}
-		// wheel over the logs or the config scrolls them, whatever panel has the focus
-		if p == paneInfo && m.source == paneContainers {
-			switch m.containerTab {
-			case containerLogsTab:
-				m.logsViewport, cmd = m.logsViewport.Update(msg)
-			case containerConfigTab:
-				m.cfgViewport, cmd = m.cfgViewport.Update(msg)
-			}
-		}
-		return m, cmd
+		cmd = m.fetchStatsCmd()
 	case logCopiedMsg:
 		if msg.err != nil {
 			m.logNotice = "Copy failed: " + msg.err.Error()
@@ -1274,46 +1382,15 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.logNotice = fmt.Sprintf("Copied %d lines", msg.lines)
 		}
-		return m, nil
 	case listTickMsg:
 		if msg.gen != m.listGen {
-			return m, nil // tick of a replaced loop
+			return m, nil, true // tick of a replaced loop
 		}
-		return m, fetchListCmd(m.listGen)
+		cmd = fetchListCmd(m.listGen)
 	case listMsg:
-		if msg.gen != m.listGen {
-			// requested before an action finished: it may show the old state.
-			// The reply to the refresh asked by actionDoneMsg follows.
-			return m, nil
-		}
-		// the answer is newer than every finished action: their transient
-		// states can go now, so the row never flashes the old state
-		for id := range m.settling {
-			delete(m.pending, id)
-			delete(m.settling, id)
-		}
-		// a failed refresh keeps the last known list; the next tick retries
-		if msg.err == nil {
-			m.setContainers(msg.containers)
-		} else {
-			m.setContainers(m.containers)
-		}
-		return m, listTick(m.listGen)
+		cmd = m.onList(msg)
 	case actionDoneMsg:
-		if msg.err != nil {
-			m.infoBox = fmt.Sprintf("Failed to %s %s: %v", msg.label, msg.id, msg.err)
-		} else {
-			m.infoBox = fmt.Sprintf("Container %s: %s done", msg.id, msg.label)
-		}
-		// keep the transient state until the fresh list arrives (settling)
-		if m.settling == nil {
-			m.settling = map[string]bool{}
-		}
-		m.settling[msg.id] = true
-		m.listGen++
-		// the old loop's tick and answer are now stale and die by themselves;
-		// this refresh starts the only loop that stays alive
-		return m, fetchListCmd(m.listGen)
+		cmd = m.onActionDone(msg)
 	case imagesDeletedMsg:
 		m.deleting = false
 		m.source = paneImages
@@ -1321,35 +1398,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.listErr == nil {
 			m.setImages(msg.images)
 		}
-		return m, nil
 	case volumesListMsg:
-		if msg.gen != m.volGen {
-			return m, nil // answer of a list that was replaced
-		}
-		m.volLoading = false
-		if msg.err != nil {
-			m.volErr = msg.err.Error()
-			m.volumeNotice("Error listing volumes: " + m.volErr)
-			m.refreshVolumeRows()
-			return m, nil
-		}
-		m.volErr = ""
-		m.setVolumes(msg.volumes)
-		return m, nil
+		m.onVolumesList(msg)
 	case networksListMsg:
-		if msg.gen != m.netGen {
-			return m, nil // answer of a list that was replaced
-		}
-		m.netLoading = false
-		if msg.err != nil {
-			m.netErr = msg.err.Error()
-			m.networkNotice("Error listing networks: " + m.netErr)
-			m.refreshNetworkRows()
-			return m, nil
-		}
-		m.netErr = ""
-		m.setNetworks(msg.networks)
-		return m, nil
+		m.onNetworksList(msg)
 	case volumesDeletedMsg:
 		m.deleting = false
 		m.volLoading = false
@@ -1360,140 +1412,472 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.refreshVolumeRows()
 		}
-		return m, nil
-	case tea.KeyMsg:
-		if m.confirm != nil || m.volConfirm != nil {
-			switch msg.String() {
-			case "y":
-				if m.volConfirm != nil {
-					return m, m.runVolConfirm()
-				}
-				return m, m.runConfirm()
-			case "n", "esc":
-				m.confirm = nil
-				m.volConfirm = nil
-			case "ctrl+c":
-				m.stopLogs()
-				return m, tea.Quit
-			}
-			return m, nil
+	default:
+		return m, nil, false
+	}
+	return m, cmd, true
+}
+
+// onLogChunk appends the lines of the open stream and asks for the next
+// chunk, unless the stream ended.
+func (m *model) onLogChunk(msg logChunkMsg) tea.Cmd {
+	if msg.gen != m.logGen || m.stream == nil {
+		return nil // chunk of a stream that was replaced or closed
+	}
+	m.appendLogs(msg.lines)
+	if msg.done {
+		m.stream.ended = true
+		if msg.err != nil {
+			m.logsErr = "log stream ended: " + msg.err.Error()
+			m.renderLogs()
 		}
-		if m.menu != nil {
-			return m.menuKey(msg)
+		return nil
+	}
+	return waitLogs(m.stream)
+}
+
+// onStats stores a stats answer in the per-container cache and schedules the
+// next request while the tab is visible: at once after a good sample (the CLI
+// is the pace), after statsInterval otherwise (no hot loop while it is down).
+func (m *model) onStats(msg statsMsg) tea.Cmd {
+	if msg.gen != m.statsGen {
+		return nil // answer of a loop that was replaced
+	}
+	if m.containerIndex(msg.id) >= 0 {
+		cache := make(map[string]statsEntry, len(m.statsCache)+1)
+		for k, v := range m.statsCache {
+			cache[k] = v
 		}
-		switch msg.String() {
-		case keyHelp:
-			m.menu = &menuState{}
-			m.menuSync()
-			return m, nil
-		case keyStart, keyStop, keyRestart:
-			if m.focus == paneImages {
-				return m, nil
-			}
-			c, ok := m.selectedContainer()
-			if !ok {
-				m.infoBox = "No container selected"
-				return m, nil
-			}
-			if _, busy := m.pending[c.ID]; busy && !m.settling[c.ID] {
-				return m, nil // one action at a time per container
-			}
-			a := actions[msg.String()]
-			if m.pending == nil {
-				m.pending = map[string]string{}
-			}
-			m.pending[c.ID] = a.pending
-			delete(m.settling, c.ID)
-			m.setContainers(m.containers) // show the transient state now
-			m.infoBox = fmt.Sprintf("Running %s on %s...", a.label, c.ID)
-			return m, containerAction(a.label, c.ID, a.run)
-		case keyDelete, keyDeleteAll:
-			if m.focus != paneImages {
-				break // not ours: the focused table keeps its own keys
-			}
-			if m.deleting {
-				return m, nil // one deletion at a time
-			}
-			switch m.pane2 {
-			case tabNetworks:
-				return m, nil // networks are read-only; d must not reach the table either
-			case tabVolumes:
-				if msg.String() == keyDelete {
-					m.askDeleteVolumes()
-				}
-				return m, nil // p (prune) does nothing for volumes
-			}
-			if msg.String() == keyDelete {
-				m.askDeleteSelected()
-			} else {
-				m.askDeleteDangling()
-			}
-			return m, nil
-		case keyToggle:
-			// space collapses/expands the group; it must not reach the table
-			// (where it is PageDown). Other panes keep their own behavior.
-			if m.focus == paneContainers {
-				return m, m.toggleGroup()
-			}
-			if m.focus == paneImages && m.pane2 == tabVolumes {
-				m.toggleMark()
-				return m, nil
-			}
-			if m.focus == paneImages && m.pane2 == tabNetworks {
-				return m, nil // nothing to mark; it is not a page down either
-			}
-		case "esc":
-			if m.focus == paneInfo && (m.logSel || m.logDrag) {
-				m.clearSelection()
-				return m, nil
-			}
-			cmd, _ := m.navigate("esc")
-			return m, cmd
-		case "h", "l", "left", "right", "tab", "shift+tab", "1", "2", "3", "0":
-			// panel navigation: handled here so the keys never reach the
-			// tables or the viewports (which bind h/l/left/right to scrolling)
-			cmd, _ := m.navigate(msg.String())
-			return m, cmd
-		case "q", "ctrl+c":
-			m.stopLogs()
-			return m, tea.Quit
-		case "[", "]":
-			// the only tab keys. Pane 2 has Images/Volumes/Networks; the
-			// container tabs work from the details panel while it shows a
-			// container and also from the containers list (pane 1 has no tabs
-			// of its own), where they show the selected container.
-			dir := 1
-			if msg.String() == "[" {
-				dir = -1
-			}
-			switch {
-			case m.focus == paneImages:
-				return m, m.switchPane2Tab(m.pane2Index() + dir)
-			case m.focus == paneContainers || m.source == paneContainers:
-				m.source = paneContainers
-				return m, m.cycleTab(dir)
-			}
-		case "enter":
-			switch m.focus {
-			case paneImages:
-				switch m.pane2 {
-				case tabVolumes:
-					m.loadVolumeInfo()
-				case tabNetworks:
-					m.loadNetworkInfo()
-				default:
-					m.loadImageInfo()
-				}
-			case paneContainers:
-				return m, m.openSelectedContainer()
-			case paneInfo:
-				if m.source == paneContainers {
-					return m, m.openContainerTab()
-				}
-			}
+		e := cache[msg.id]
+		e.err = msg.err
+		if msg.err == nil {
+			e.stats, e.has, e.at, e.gen = msg.stats, true, m.clock(), msg.gen
+		}
+		cache[msg.id] = e
+		m.statsCache = cache
+	}
+	if !m.statsActive() {
+		return nil
+	}
+	if msg.err != nil {
+		return m.statsTick(msg.gen)
+	}
+	return m.fetchStatsCmd()
+}
+
+// containerIndex returns the index of the container with that ID, or -1.
+func (m model) containerIndex(id string) int {
+	for i, c := range m.containers {
+		if c.ID == id {
+			return i
 		}
 	}
+	return -1
+}
 
+// pruneStatsCache drops the entries of containers that left the list, so the
+// cache never holds more than len(m.containers) entries.
+func (m *model) pruneStatsCache() {
+	drop := false
+	for id := range m.statsCache {
+		if m.containerIndex(id) < 0 {
+			drop = true
+			break
+		}
+	}
+	if !drop {
+		return
+	}
+	cache := make(map[string]statsEntry, len(m.statsCache))
+	for id, e := range m.statsCache {
+		if m.containerIndex(id) >= 0 {
+			cache[id] = e
+		}
+	}
+	m.statsCache = cache
+}
+
+// onList applies a container list answer and schedules the next tick.
+func (m *model) onList(msg listMsg) tea.Cmd {
+	if msg.gen != m.listGen {
+		// requested before an action finished: it may show the old state.
+		// The reply to the refresh asked by actionDoneMsg follows.
+		return nil
+	}
+	// the answer is newer than every finished action: their transient
+	// states can go now, so the row never flashes the old state
+	for id := range m.settling {
+		delete(m.pending, id)
+		delete(m.settling, id)
+	}
+	// a failed refresh keeps the last known list; the next tick retries
+	if msg.err == nil {
+		m.setContainers(msg.containers)
+	} else {
+		m.setContainers(m.containers)
+	}
+	return listTick(m.listGen)
+}
+
+// onActionDone reports the end of a start/stop/restart and starts the refresh
+// that clears its transient state.
+func (m *model) onActionDone(msg actionDoneMsg) tea.Cmd {
+	if msg.err != nil {
+		m.infoBox = fmt.Sprintf("Failed to %s %s: %v", msg.label, msg.id, msg.err)
+	} else {
+		m.infoBox = fmt.Sprintf("Container %s: %s done", msg.id, msg.label)
+	}
+	// keep the transient state until the fresh list arrives (settling)
+	if m.settling == nil {
+		m.settling = map[string]bool{}
+	}
+	m.settling[msg.id] = true
+	m.listGen++
+	// the old loop's tick and answer are now stale and die by themselves;
+	// this refresh starts the only loop that stays alive
+	return fetchListCmd(m.listGen)
+}
+
+// onVolumesList applies the answer of a volume list request.
+func (m *model) onVolumesList(msg volumesListMsg) {
+	if msg.gen != m.volGen {
+		return // answer of a list that was replaced
+	}
+	m.volLoading = false
+	if msg.err != nil {
+		m.volErr = msg.err.Error()
+		m.volumeNotice("Error listing volumes: " + m.volErr)
+		m.refreshVolumeRows()
+		return
+	}
+	m.volErr = ""
+	m.setVolumes(msg.volumes)
+}
+
+// onNetworksList applies the answer of a network list request.
+func (m *model) onNetworksList(msg networksListMsg) {
+	if msg.gen != m.netGen {
+		return // answer of a list that was replaced
+	}
+	m.netLoading = false
+	if msg.err != nil {
+		m.netErr = msg.err.Error()
+		m.networkNotice("Error listing networks: " + m.netErr)
+		m.refreshNetworkRows()
+		return
+	}
+	m.netErr = ""
+	m.setNetworks(msg.networks)
+}
+
+// updateMouse handles clicks, drags and the wheel. The open modal (see
+// activeModal) owns the mouse: confirm modals ignore it, the keybindings menu
+// uses it.
+func (m model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if md := m.activeModal(); md != nil {
+		return md.mouse(m, msg)
+	}
+	if m.logDrag && (msg.Action == tea.MouseActionMotion || msg.Action == tea.MouseActionRelease) {
+		cmd := m.logsMouse(msg)
+		return m, cmd
+	}
+	m.logDrag = false // a new press or a wheel turn means the drag is over
+	p, ok := m.paneAt(msg.X, msg.Y)
+	if !ok {
+		return m, nil
+	}
+	var cmd tea.Cmd
+	if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress {
+		cmd = m.pressPane(p, msg)
+	} else {
+		cmd = m.wheelPane(p, msg)
+	}
+	return m, cmd
+}
+
+// pressPane handles a left press on pane p: a list click, or a focus change
+// (plus the start of a selection when the press is on the logs text).
+func (m *model) pressPane(p pane, msg tea.MouseMsg) tea.Cmd {
+	if p == paneContainers || p == paneImages {
+		return m.clickList(p, msg.X, msg.Y)
+	}
+	cmd := m.focusPane(p)
+	if p == paneInfo && m.textVisible() {
+		logs := m.logsMouse(msg)
+		return tea.Batch(cmd, logs)
+	}
+	return cmd
+}
+
+// wheelPane scrolls the logs or the config when the pointer is over pane 3,
+// whatever panel has the focus. Any other button or pane does nothing.
+func (m *model) wheelPane(p pane, msg tea.MouseMsg) (cmd tea.Cmd) {
+	if p == paneInfo && m.source == paneContainers {
+		switch m.containerTab {
+		case containerLogsTab:
+			m.logsViewport, cmd = m.logsViewport.Update(msg)
+		case containerConfigTab:
+			m.cfgViewport, cmd = m.cfgViewport.Update(msg)
+		}
+	}
+	return cmd
+}
+
+// updateKey handles a key: the open modal (see activeModal) first, then the
+// global keys. A key no global handler takes goes to the focused widget.
+func (m model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if md := m.activeModal(); md != nil {
+		return md.key(m, msg)
+	}
+	next, cmd, done := m.globalKey(msg)
+	if done {
+		return next, cmd
+	}
+	return next.forwardToFocused(msg)
+}
+
+// confirmKey answers a deletion modal; it swallows every key.
+func (m model) confirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "y":
+		if m.volConfirm != nil {
+			cmd := m.runVolConfirm()
+			return m, cmd
+		}
+		cmd := m.runConfirm()
+		return m, cmd
+	case "n", "esc":
+		m.confirm = nil
+		m.volConfirm = nil
+	case "ctrl+c":
+		m.stopLogs()
+		return m, tea.Quit
+	}
+	return m, nil
+}
+
+// modal is one of the overlays that own the screen while open. activeModal
+// returns the one that is open (nil when none) so that keys, mouse and
+// rendering share a single priority chain. The state of each modal stays in
+// its own model field (confirm, volConfirm, menu; nil means closed); the
+// implementations only dispatch to the functions that already handle it.
+// To add a modal: add its state field, implement this interface and add it to
+// activeModal in priority order.
+type modal interface {
+	key(m model, msg tea.KeyMsg) (tea.Model, tea.Cmd)
+	mouse(m model, msg tea.MouseMsg) (tea.Model, tea.Cmd)
+	view(m model) string
+}
+
+// activeModal returns the open modal by priority: the image confirm, the
+// volume confirm, then the keybindings menu. It is nil when none is open.
+func (m model) activeModal() modal {
+	switch {
+	case m.confirm != nil:
+		return confirmModalUI{}
+	case m.volConfirm != nil:
+		return volConfirmModalUI{}
+	case m.menu != nil:
+		return menuModalUI{}
+	}
+	return nil
+}
+
+// confirmModalUI is the image deletion confirm. confirmKey answers both
+// confirm kinds; the mouse is ignored.
+type confirmModalUI struct{}
+
+func (confirmModalUI) key(m model, msg tea.KeyMsg) (tea.Model, tea.Cmd) { return m.confirmKey(msg) }
+func (confirmModalUI) mouse(m model, _ tea.MouseMsg) (tea.Model, tea.Cmd) {
+	return m, nil
+}
+func (confirmModalUI) view(m model) string { return confirmModal(m.width, m.height, *m.confirm) }
+
+// volConfirmModalUI is the volume deletion confirm (same keys and mouse rules
+// as the image confirm).
+type volConfirmModalUI struct{}
+
+func (volConfirmModalUI) key(m model, msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	return m.confirmKey(msg)
+}
+func (volConfirmModalUI) mouse(m model, _ tea.MouseMsg) (tea.Model, tea.Cmd) {
+	return m, nil
+}
+func (volConfirmModalUI) view(m model) string {
+	return volumeConfirmModal(m.width, m.height, *m.volConfirm)
+}
+
+// menuModalUI is the keybindings menu.
+type menuModalUI struct{}
+
+func (menuModalUI) key(m model, msg tea.KeyMsg) (tea.Model, tea.Cmd)     { return m.menuKey(msg) }
+func (menuModalUI) mouse(m model, msg tea.MouseMsg) (tea.Model, tea.Cmd) { return m.menuMouse(msg) }
+func (menuModalUI) view(m model) string                                  { return m.menuView() }
+
+// globalKey handles the keys that act before any widget sees them. done is
+// false when the key was not consumed and must reach the focused widget; the
+// returned model keeps the changes made on the way (enter on the images panel
+// loads the details and still reaches the table).
+func (m model) globalKey(msg tea.KeyMsg) (next model, cmd tea.Cmd, done bool) {
+	switch k := msg.String(); k {
+	case keyHelp:
+		m.menu = &menuState{}
+		m.menuSync()
+		return m, nil, true
+	case keyStart, keyStop, keyRestart:
+		cmd = m.actionKey(k)
+		return m, cmd, true
+	case keyDelete, keyDeleteAll:
+		if cmd, ok := m.deleteKey(k); ok {
+			return m, cmd, true
+		}
+	case keyToggle:
+		if cmd, ok := m.toggleKey(); ok {
+			return m, cmd, true
+		}
+	case "esc":
+		if m.focus == paneInfo && (m.logSel || m.logDrag) {
+			m.clearSelection()
+			return m, nil, true
+		}
+		cmd, _ := m.navigate("esc")
+		return m, cmd, true
+	case "h", "l", "tab", "shift+tab", "1", "2", "3", "0":
+		// panel navigation: handled here so the keys never reach the
+		// tables or the viewports (which bind h/l to horizontal scrolling).
+		// left/right are deliberately not bound: they fall through to the
+		// widget, where the viewports' horizontal step is 0 (no scroll)
+		cmd, _ := m.navigate(k)
+		return m, cmd, true
+	case "q", "ctrl+c":
+		m.stopLogs()
+		return m, tea.Quit, true
+	case "[", "]":
+		if cmd, ok := m.tabKey(k); ok {
+			return m, cmd, true
+		}
+	case "enter":
+		if cmd, ok := m.enterKey(); ok {
+			return m, cmd, true
+		}
+	}
+	return m, nil, false
+}
+
+// actionKey starts, stops or restarts the selected container. The images
+// panel ignores these keys.
+func (m *model) actionKey(k string) tea.Cmd {
+	if m.focus == paneImages {
+		return nil
+	}
+	c, ok := m.selectedContainer()
+	if !ok {
+		m.infoBox = "No container selected"
+		return nil
+	}
+	if _, busy := m.pending[c.ID]; busy && !m.settling[c.ID] {
+		return nil // one action at a time per container
+	}
+	a := actions[k]
+	if m.pending == nil {
+		m.pending = map[string]string{}
+	}
+	m.pending[c.ID] = a.pending
+	delete(m.settling, c.ID)
+	m.setContainers(m.containers) // show the transient state now
+	m.infoBox = fmt.Sprintf("Running %s on %s...", a.label, c.ID)
+	return containerAction(a.label, c.ID, a.run)
+}
+
+// deleteKey handles d/p. ok is false outside the images panel: the focused
+// table keeps its own keys.
+func (m *model) deleteKey(k string) (cmd tea.Cmd, ok bool) {
+	if m.focus != paneImages {
+		return nil, false
+	}
+	if m.deleting {
+		return nil, true // one deletion at a time
+	}
+	switch m.pane2 {
+	case tabNetworks:
+		return nil, true // networks are read-only; d must not reach the table either
+	case tabVolumes:
+		if k == keyDelete {
+			m.askDeleteVolumes()
+		}
+		return nil, true // p (prune) does nothing for volumes
+	}
+	if k == keyDelete {
+		m.askDeleteSelected()
+	} else {
+		m.askDeleteDangling()
+	}
+	return nil, true
+}
+
+// toggleKey handles space: it collapses/expands the group and must not reach
+// the table (where it is PageDown). Other panes keep their own behavior.
+func (m *model) toggleKey() (cmd tea.Cmd, ok bool) {
+	if m.focus == paneContainers {
+		return m.toggleGroup(), true
+	}
+	if m.focus == paneImages && m.pane2 == tabVolumes {
+		m.toggleMark()
+		return nil, true
+	}
+	if m.focus == paneImages && m.pane2 == tabNetworks {
+		return nil, true // nothing to mark; it is not a page down either
+	}
+	return nil, false
+}
+
+// tabKey handles [ and ], the only tab keys. Pane 2 has
+// Images/Volumes/Networks; the container tabs work from the details panel
+// while it shows a container and also from the containers list (pane 1 has no
+// tabs of its own), where they show the selected container.
+func (m *model) tabKey(k string) (cmd tea.Cmd, ok bool) {
+	dir := 1
+	if k == "[" {
+		dir = -1
+	}
+	switch {
+	case m.focus == paneImages:
+		return m.switchPane2Tab(m.pane2Index() + dir), true
+	case m.focus == paneContainers || m.source == paneContainers:
+		m.source = paneContainers
+		return m.cycleTab(dir), true
+	}
+	return nil, false
+}
+
+// enterKey opens the selection of the focused panel. Enter on the images
+// panel loads the details and still reaches the table (ok is false).
+func (m *model) enterKey() (cmd tea.Cmd, ok bool) {
+	switch m.focus {
+	case paneImages:
+		switch m.pane2 {
+		case tabVolumes:
+			m.loadVolumeInfo()
+		case tabNetworks:
+			m.loadNetworkInfo()
+		default:
+			m.loadImageInfo()
+		}
+	case paneContainers:
+		return m.openSelectedContainer(), true
+	case paneInfo:
+		if m.source == paneContainers {
+			return m.openContainerTab(), true
+		}
+	}
+	return nil, false
+}
+
+// forwardToFocused sends the message to the widget of the focused panel (the
+// table or the viewport) and applies what follows a selection change: header
+// skipping and the stats of the newly selected container.
+func (m model) forwardToFocused(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
 	switch m.focus {
 	case paneContainers:
 		before := m.containersTable.Cursor()
@@ -1653,14 +2037,8 @@ func (m model) View() string {
 	if m.width == 0 || m.height == 0 {
 		return ""
 	}
-	if m.confirm != nil {
-		return confirmModal(m.width, m.height, *m.confirm)
-	}
-	if m.volConfirm != nil {
-		return volumeConfirmModal(m.width, m.height, *m.volConfirm)
-	}
-	if m.menu != nil {
-		return m.menuView()
+	if md := m.activeModal(); md != nil {
+		return md.view(m)
 	}
 
 	_, rightWidth, topHeight, bottomHeight := m.layout()
@@ -1703,7 +2081,7 @@ func (m model) View() string {
 				break
 			}
 			logs := m.logsView()
-			bar := scrollbar(m.logsViewport.Height, m.logsViewport.TotalLineCount(), m.logsViewport.YOffset)
+			bar := termui.Scrollbar(m.logsViewport.Height, m.logsViewport.TotalLineCount(), m.logsViewport.YOffset)
 			content = lipgloss.JoinHorizontal(lipgloss.Top, logs, bar)
 		case containerConfigTab:
 			content = m.configView(max(1, rightWidth-6))
@@ -1731,25 +2109,34 @@ func (m model) statsView(width int) string {
 	if !ok {
 		return "No container selected"
 	}
-	if m.statsID != c.ID {
+	e, known := m.statsCache[c.ID]
+	if !known {
 		return "Loading stats..."
 	}
 	// while the container is stopped or restarting the CLI has no samples.
 	// Keep the last numbers on screen (dimmed notice) and keep polling, so the
 	// stats come back by themselves.
-	notice := ""
-	if m.statsErr != nil {
-		msg := "Stats unavailable: " + m.statsErr.Error()
-		if errors.Is(m.statsErr, container.ErrNotRunning) {
+	warn := lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	age := ""
+	if e.has {
+		age = formatAge(m.clock().Sub(e.at))
+	}
+	footer := "live"
+	if e.err != nil {
+		msg := "Stats unavailable: " + e.err.Error()
+		if errors.Is(e.err, container.ErrNotRunning) {
 			msg = "Container not running, waiting for it..."
 		}
-		if !m.hasStats {
+		if !e.has {
 			return msg
 		}
-		notice = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(msg + " (showing last sample)")
+		footer = warn.Render(msg + " (showing last sample, " + age + ")")
+	} else if e.gen != m.statsGen {
+		// cached sample shown while the fresh one is on its way
+		footer = warn.Render("updating... (sample " + age + ")")
 	}
 
-	s := m.stats
+	s := e.stats
 	barWidth := min(max(width-16, 10), 40)
 	label := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Width(8)
 
@@ -1759,52 +2146,31 @@ func (m model) statsView(width int) string {
 	}
 
 	lines := []string{
-		label.Render("CPU") + progressBar(s.CPUUtilization, barWidth) + fmt.Sprintf(" %5.1f%%", s.CPUPercent()),
-		label.Render("Memory") + progressBar(memFrac, barWidth) + fmt.Sprintf(" %5.1f%%", memFrac*100),
-		label.Render("") + fmt.Sprintf("%s / %s", formatBytes(s.MemoryUsageBytes), formatBytes(s.MemoryLimitBytes)),
+		label.Render("CPU") + termui.ProgressBar(s.CPUUtilization, barWidth) + fmt.Sprintf(" %5.1f%%", s.CPUPercent()),
+		label.Render("Memory") + termui.ProgressBar(memFrac, barWidth) + fmt.Sprintf(" %5.1f%%", memFrac*100),
+		label.Render("") + fmt.Sprintf("%s / %s", termui.FormatBytes(s.MemoryUsageBytes), termui.FormatBytes(s.MemoryLimitBytes)),
 		"",
-		label.Render("Network") + fmt.Sprintf("↓ %s   ↑ %s", formatBytes(s.NetworkRxBytes), formatBytes(s.NetworkTxBytes)),
-		label.Render("Disk") + fmt.Sprintf("read %s   write %s", formatBytes(s.BlockReadBytes), formatBytes(s.BlockWriteBytes)),
+		label.Render("Network") + fmt.Sprintf("↓ %s   ↑ %s", termui.FormatBytes(s.NetworkRxBytes), termui.FormatBytes(s.NetworkTxBytes)),
+		label.Render("Disk") + fmt.Sprintf("read %s   write %s", termui.FormatBytes(s.BlockReadBytes), termui.FormatBytes(s.BlockWriteBytes)),
 		label.Render("Procs") + fmt.Sprintf("%d", s.NumProcesses),
 		"",
 	}
-	if notice != "" {
-		lines = append(lines, notice)
-	} else {
-		lines = append(lines, label.Render("")+"live")
+	if footer == "live" {
+		footer = label.Render("") + footer
 	}
+	lines = append(lines, footer)
 	return strings.Join(lines, "\n")
 }
 
-// progressBar renders frac (0..1, clamped) as a bar of the given width. The
-// color goes green, yellow, red as the value grows.
-func progressBar(frac float64, width int) string {
-	frac = min(max(frac, 0), 1)
-	filled := int(frac*float64(width) + 0.5)
-	color := "42"
-	switch {
-	case frac >= 0.85:
-		color = "196"
-	case frac >= 0.6:
-		color = "220"
+// formatAge renders how old a sample is, e.g. "12s ago".
+func formatAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
 	}
-	on := lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Render(strings.Repeat("█", filled))
-	off := lipgloss.NewStyle().Foreground(lipgloss.Color("238")).Render(strings.Repeat("░", width-filled))
-	return on + off
-}
-
-// formatBytes renders a byte count with binary units (KiB, MiB, ...).
-func formatBytes(b uint64) string {
-	const unit = 1024
-	if b < unit {
-		return fmt.Sprintf("%d B", b)
+	if d >= time.Minute {
+		return fmt.Sprintf("%dm%02ds ago", int(d/time.Minute), int(d%time.Minute/time.Second))
 	}
-	v, exp := float64(b)/unit, 0
-	for v >= unit && exp < 3 {
-		v /= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %ciB", v, "KMGT"[exp])
+	return fmt.Sprintf("%ds ago", int(d/time.Second))
 }
 
 func (m model) containerTabs() string {
@@ -1826,7 +2192,7 @@ func (m model) containerTabs() string {
 		}
 	}
 	headers = append(headers, inactiveTab.Render(keyHelp+" keys"))
-	if m.logNotice != "" && m.logsActive() {
+	if m.logNotice != "" && m.noticeVisible() {
 		// room left in the panel (width - border - padding), minus the tabs
 		_, rightWidth, _, _ := m.layout()
 		room := rightWidth - 6 - lipgloss.Width(lipgloss.JoinHorizontal(lipgloss.Left, headers...)) - 2
@@ -1836,6 +2202,16 @@ func (m model) containerTabs() string {
 		}
 	}
 	return lipgloss.JoinHorizontal(lipgloss.Left, headers...)
+}
+
+// noticeVisible reports whether the copy notice belongs to the tab on screen:
+// a logs copy shows on the Logs tab, a Config copy only on the Config of the
+// same container.
+func (m model) noticeVisible() bool {
+	if m.noticeFor != "" {
+		return m.noticeFor == m.surfaceName()
+	}
+	return m.logsActive()
 }
 
 func main() {
@@ -1937,6 +2313,8 @@ func main() {
 		copy:            defaultCopy,
 		getContainer:    container.GetDetails,
 		getConfig:       container.GetConfig,
+		getStats:        container.GetStats,
+		now:             time.Now,
 		cfgViewport:     viewport.New(infoBoxWidth, infoBoxRows),
 		getImage:        image.GetDetails,
 		listImages:      image.ListAll,
@@ -1975,35 +2353,6 @@ func placeModal(width, height int, content string) string {
 		Render(content)
 	placed := lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
 	return lipgloss.NewStyle().MaxWidth(width).MaxHeight(height).Render(placed)
-}
-
-// scrollbar renders a one-column vertical scrollbar of the given height. The
-// thumb size is proportional to the visible part of the content and its
-// position follows the scroll offset.
-func scrollbar(height, total, offset int) string {
-	if height < 1 {
-		return ""
-	}
-	track := lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
-	thumb := lipgloss.NewStyle().Foreground(lipgloss.Color("57"))
-
-	thumbSize, thumbPos := height, 0
-	if total > height {
-		thumbSize = max(1, height*height/total)
-		maxOffset := total - height
-		offset = min(max(offset, 0), maxOffset)
-		thumbPos = (offset*(height-thumbSize) + maxOffset/2) / maxOffset
-	}
-
-	lines := make([]string, height)
-	for i := range lines {
-		if i >= thumbPos && i < thumbPos+thumbSize {
-			lines[i] = thumb.Render("█")
-		} else {
-			lines[i] = track.Render("│")
-		}
-	}
-	return strings.Join(lines, "\n")
 }
 
 // --- dangling images ---
@@ -2383,20 +2732,11 @@ func (m *model) setVolumes(vols []volume.Volume) {
 		m.marked = kept
 	}
 	m.refreshVolumeRows()
-	if len(vols) == 0 {
-		m.volumeTable.SetCursor(0)
-		return
+	names := make([]string, len(vols))
+	for i, v := range vols {
+		names[i] = v.Name
 	}
-	cursor := min(max(idx, 0), len(vols)-1)
-	if hadPrev {
-		for i, v := range vols {
-			if v.Name == prev.Name {
-				cursor = i
-				break
-			}
-		}
-	}
-	m.volumeTable.SetCursor(cursor)
+	m.volumeTable.SetCursor(keepCursor(names, prev.Name, hadPrev, idx))
 }
 
 // toggleMark marks or unmarks the volume under the cursor.
@@ -2576,20 +2916,28 @@ func (m *model) setNetworks(nets []network.Network) {
 	idx := m.networkTable.Cursor()
 	m.networks, m.netLoaded = nets, true
 	m.refreshNetworkRows()
-	if len(nets) == 0 {
-		m.networkTable.SetCursor(0)
-		return
+	names := make([]string, len(nets))
+	for i, n := range nets {
+		names[i] = n.Name
 	}
-	cursor := min(max(idx, 0), len(nets)-1)
+	m.networkTable.SetCursor(keepCursor(names, prev.Name, hadPrev, idx))
+}
+
+// keepCursor returns the table cursor after a list refresh: the row of the
+// previously selected name while it still exists, otherwise the old index
+// clamped to the new list (0 for an empty list). Volumes and networks share it.
+func keepCursor(names []string, prev string, hadPrev bool, idx int) int {
+	if len(names) == 0 {
+		return 0
+	}
 	if hadPrev {
-		for i, n := range nets {
-			if n.Name == prev.Name {
-				cursor = i
-				break
+		for i, n := range names {
+			if n == prev {
+				return i
 			}
 		}
 	}
-	m.networkTable.SetCursor(cursor)
+	return min(max(idx, 0), len(names)-1)
 }
 
 // networkNotice shows a message about networks in the details panel.
@@ -2879,7 +3227,7 @@ func volumeDetails(v volume.Volume, containers []container.Container) string {
 		"Status: " + status,
 		"Driver: " + v.Driver,
 		"Format: " + v.Format,
-		"Capacity: " + formatBytes(v.CapacityBytes) + " (provisioned, not used space)",
+		"Capacity: " + termui.FormatBytes(v.CapacityBytes) + " (provisioned, not used space)",
 		"Created: " + created,
 		"Mount source: " + v.Source,
 	}
@@ -3295,15 +3643,16 @@ var commands = []command{
 	{keys: "enter", msg: msgEnter, desc: "Reload the current tab", section: secDetails, when: whenDetailsOfContainer, state: stateNeedContainer},
 	{keys: "[", msg: runeMsg("["), desc: "Previous tab (Info / Logs / Stats / Config)", section: secDetails, when: whenDetailsOfContainer},
 	{keys: "]", msg: runeMsg("]"), desc: "Next tab (Info / Logs / Stats / Config)", section: secDetails, when: whenDetailsOfContainer},
-	{keys: "esc", msg: msgEsc, desc: "Back to the list (first clears a logs selection)", section: secDetails, when: whenDetailsFocused},
+	{keys: "esc", msg: msgEsc, desc: "Back to the list (first clears a text selection)", section: secDetails, when: whenDetailsFocused},
 	{keys: "↑/↓", desc: "Scroll the logs (also the mouse wheel)", section: secDetails, when: whenLogs},
 	{keys: "drag", desc: "Select logs text and copy it", section: secDetails, when: whenLogs},
 	{keys: "↑/↓", desc: "Scroll the config (also the mouse wheel)", section: secDetails, when: whenConfig},
+	{keys: "drag", desc: "Select config text and copy it", section: secDetails, when: whenConfig},
 	{keys: "—", desc: "Read-only: pick items in their panel", section: secDetails, when: whenDetailsOfOther},
 
 	// Global
-	{keys: "h / ←", msg: runeMsg("h"), desc: "Previous panel", section: secGlobal},
-	{keys: "l / →", msg: runeMsg("l"), desc: "Next panel", section: secGlobal},
+	{keys: "h", msg: runeMsg("h"), desc: "Previous panel", section: secGlobal},
+	{keys: "l", msg: runeMsg("l"), desc: "Next panel", section: secGlobal},
 	{keys: "tab", msg: msgTab, desc: "Next panel", section: secGlobal},
 	{keys: "shift+tab", msg: msgShiftTab, desc: "Previous panel", section: secGlobal},
 	{keys: "1 2 3 / 0", msg: runeMsg("2"), desc: "Jump to panel 1 / 2 / 3 (0 = 3); enter runs 2", section: secGlobal, state: stateJumpTo2},
@@ -3864,6 +4213,7 @@ func formatInfo(d container.ContainerDetails) string {
 func (m *model) applyConfig(id, text string, err error) {
 	same := m.cfgID == id
 	m.cfgID = id
+	old := m.cfgLines
 	if err != nil {
 		m.cfgErr = fmt.Sprintf("Error inspecting container %s: %v", id, err)
 		m.cfgLines = nil
@@ -3871,7 +4221,10 @@ func (m *model) applyConfig(id, text string, err error) {
 		m.cfgErr = ""
 		m.cfgLines = strings.Split(text, "\n")
 	}
-	m.cfgRows, m.cfgStarts = nil, nil
+	if !same || !slices.Equal(old, m.cfgLines) {
+		m.clearSelection() // positions refer to the old text
+	}
+	m.cfgRows, m.cfgText, m.cfgStarts = nil, nil, nil
 	m.renderConfig()
 	if !same {
 		m.cfgViewport.GotoTop()
@@ -3892,13 +4245,18 @@ func (m *model) renderConfig() {
 		}
 	}
 	rows := make([]string, 0, len(m.cfgLines))
+	text := make([]logRow, 0, len(m.cfgLines))
 	starts := make([]int, 0, len(m.cfgLines)+1)
-	for _, l := range m.cfgLines {
+	for i, l := range m.cfgLines {
 		starts = append(starts, len(rows))
-		rows = append(rows, wrapJSONLine(l, w)...)
+		for _, r := range wrapJSONLine(l, w) {
+			r.line = i
+			rows = append(rows, r.text)
+			text = append(text, r)
+		}
 	}
 	starts = append(starts, len(rows))
-	m.cfgRows, m.cfgStarts, m.cfgWrapW = rows, starts, w
+	m.cfgRows, m.cfgText, m.cfgStarts, m.cfgWrapW = rows, text, starts, w
 	m.cfgViewport.SetContent(strings.Join(rows, "\n"))
 	if hasTop && topLine+1 < len(starts) {
 		n := starts[topLine+1] - starts[topLine]
@@ -3925,135 +4283,27 @@ func (m model) configView(width int) string {
 	top := min(max(m.cfgViewport.YOffset, 0), len(m.cfgRows))
 	end := min(top+h, len(m.cfgRows))
 	w := m.cfgViewport.Width
-	text := lipgloss.NewStyle().Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(strings.Join(m.cfgRows[top:end], "\n"))
-	bar := scrollbar(h, len(m.cfgRows), m.cfgViewport.YOffset)
+	text := lipgloss.NewStyle().Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(strings.Join(m.highlightedRows(m.cfgText, top, end), "\n"))
+	bar := termui.Scrollbar(h, len(m.cfgRows), m.cfgViewport.YOffset)
 	return lipgloss.JoinHorizontal(lipgloss.Top, text, bar)
 }
 
-// JSON syntax colors (256-color palette).
-const (
-	jsonKeyColor     = "75"
-	jsonStringColor  = "114"
-	jsonNumberColor  = "180"
-	jsonLiteralColor = "203"
-	jsonPunctColor   = "240"
-)
-
-// jsonSpan is a run of one line with one color ("" = unstyled).
-type jsonSpan struct {
-	text  string
-	color string
-}
-
-// jsonSpans splits one line of indented JSON into colored runs. The runs
-// always concatenate back to the exact input, whatever it contains.
-func jsonSpans(line string) []jsonSpan {
-	var spans []jsonSpan
-	add := func(text, color string) {
-		if text == "" {
-			return
-		}
-		if n := len(spans); n > 0 && spans[n-1].color == "" && color == "" {
-			spans[n-1].text += text // merge neighbouring plain runs
-			return
-		}
-		spans = append(spans, jsonSpan{text, color})
-	}
-	for i := 0; i < len(line); {
-		c := line[i]
-		switch {
-		case c == '"':
-			j := i + 1
-			for j < len(line) && line[j] != '"' {
-				if line[j] == '\\' && j+1 < len(line) {
-					j++
-				}
-				j++
-			}
-			j = min(j+1, len(line))
-			color := jsonStringColor
-			if rest := strings.TrimLeft(line[j:], " "); strings.HasPrefix(rest, ":") {
-				color = jsonKeyColor
-			}
-			add(line[i:j], color)
-			i = j
-		case strings.IndexByte("{}[],:", c) >= 0:
-			add(line[i:i+1], jsonPunctColor)
-			i++
-		case c == '-' || (c >= '0' && c <= '9'):
-			j := i + 1
-			for j < len(line) && strings.IndexByte("0123456789+-.eE", line[j]) >= 0 {
-				j++
-			}
-			add(line[i:j], jsonNumberColor)
-			i = j
-		case c >= 'a' && c <= 'z':
-			j := i + 1
-			for j < len(line) && line[j] >= 'a' && line[j] <= 'z' {
-				j++
-			}
-			word := line[i:j]
-			if word == "true" || word == "false" || word == "null" {
-				add(word, jsonLiteralColor)
-			} else {
-				add(word, "")
-			}
-			i = j
-		default:
-			j := i + 1
-			for j < len(line) && !strings.ContainsRune("\"{}[],:-0123456789abcdefghijklmnopqrstuvwxyz", rune(line[j])) {
-				j++
-			}
-			add(line[i:j], "")
-			i = j
-		}
-	}
-	return spans
-}
-
-// renderSpans draws the part [from,to) (byte offsets of the plain line) of
-// the spans, each run in its own color.
-func renderSpans(spans []jsonSpan, from, to int) string {
-	var b strings.Builder
-	pos := 0
-	for _, sp := range spans {
-		a, z := max(from, pos), min(to, pos+len(sp.text))
-		pos += len(sp.text)
-		if a >= z {
-			continue
-		}
-		piece := sp.text[a-(pos-len(sp.text)) : z-(pos-len(sp.text))]
-		if sp.color == "" {
-			b.WriteString(piece)
-		} else {
-			b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(sp.color)).Render(piece))
-		}
-	}
-	return b.String()
-}
-
-// colorizeJSONLine colors one line of indented JSON. Stripping the ANSI codes
-// gives back the line unchanged.
-func colorizeJSONLine(line string) string {
-	return renderSpans(jsonSpans(line), 0, len(line))
-}
-
-// wrapJSONLine hard-wraps a JSON line to width cells and colors every row. The
+// wrapJSONLine hard-wraps a JSON line to width cells and colors every row (the
+// text of each returned row; plain and width describe the visible text). The
 // line is colored first and cut afterwards, so a wrapped string keeps its color
 // on every row. If wrapping ever changed the text, rows are colored alone.
-func wrapJSONLine(line string, width int) []string {
-	parts := wrapRows(line, width)
-	rows := make([]string, len(parts))
-	spans := jsonSpans(line)
+func wrapJSONLine(line string, width int) []logRow {
+	rows := wrapRows(line, width)
+	spans := termui.JSONSpans(line)
 	pos := 0
-	for i, p := range parts {
+	for i, p := range rows {
 		if !strings.HasPrefix(line[pos:], p.plain) {
-			for j, q := range parts { // not a plain cut: color each row on its own
-				rows[j] = colorizeJSONLine(q.plain)
+			for j := range rows { // not a plain cut: color each row on its own
+				rows[j].text = termui.ColorizeJSONLine(rows[j].plain)
 			}
 			return rows
 		}
-		rows[i] = renderSpans(spans, pos, pos+len(p.plain))
+		rows[i].text = termui.RenderSpans(spans, pos, pos+len(p.plain))
 		pos += len(p.plain)
 	}
 	return rows

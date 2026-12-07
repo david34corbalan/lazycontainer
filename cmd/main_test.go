@@ -8,6 +8,7 @@ import (
 	container "lazycontainer/pkg/container"
 	image "lazycontainer/pkg/image"
 	network "lazycontainer/pkg/network"
+	termui "lazycontainer/pkg/termui"
 	volume "lazycontainer/pkg/volume"
 	"reflect"
 	"sort"
@@ -72,37 +73,6 @@ func TestLogsStartAtBottom(t *testing.T) {
 	}
 }
 
-func TestScrollbarThumb(t *testing.T) {
-	thumbRows := func(bar string) (first, count int) {
-		first = -1
-		for i, l := range strings.Split(bar, "\n") {
-			if strings.Contains(l, "█") {
-				if first < 0 {
-					first = i
-				}
-				count++
-			}
-		}
-		return
-	}
-	// content fits: thumb fills the track
-	if _, n := thumbRows(scrollbar(10, 5, 0)); n != 10 {
-		t.Errorf("fits: thumb rows = %d, want 10", n)
-	}
-	// 100 lines in 10 rows: small thumb, top then bottom
-	first, n := thumbRows(scrollbar(10, 100, 0))
-	if first != 0 || n != 1 {
-		t.Errorf("top: first=%d n=%d", first, n)
-	}
-	first, _ = thumbRows(scrollbar(10, 100, 90))
-	if first != 9 {
-		t.Errorf("bottom: first=%d, want 9", first)
-	}
-	if h := lipgloss.Height(scrollbar(10, 100, 45)); h != 10 {
-		t.Errorf("height = %d", h)
-	}
-}
-
 func TestLogsViewWithScrollbarKeepsSize(t *testing.T) {
 	cols := []table.Column{{Title: "C", Width: 10}, {Title: "", Width: 25}}
 	m := model{
@@ -132,6 +102,9 @@ func newTestModel() model {
 		imageTable:      table.New(table.WithColumns(cols)),
 		containerTab:    containerInfoTab,
 		logsViewport:    viewport.New(10, 10),
+		// stats never run the CLI in tests; answers come from fakes
+		getStats:   func(string) (container.Stats, error) { return container.Stats{}, container.ErrNotRunning },
+		statsRetry: time.Nanosecond, // a retry tick fires at once: tests never sleep
 	}
 	m.resize(120, 40)
 	return m
@@ -290,14 +263,6 @@ func TestStaleStatsTickIsIgnored(t *testing.T) {
 	}
 }
 
-func TestFormatBytes(t *testing.T) {
-	for in, want := range map[uint64]string{0: "0 B", 1023: "1023 B", 1024: "1.0 KiB", 343715840: "327.8 MiB", 4 << 30: "4.0 GiB"} {
-		if got := formatBytes(in); got != want {
-			t.Errorf("formatBytes(%d) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestStatsRefetchOnSelectionChange(t *testing.T) {
 	m := newTestModel()
 	m.setContainers([]container.Container{{ID: "a", Name: "a"}, {ID: "b", Name: "b"}})
@@ -402,8 +367,15 @@ func TestStatsSurviveContainerRestart(t *testing.T) {
 
 func TestStatsNeverShowOtherContainersNumbers(t *testing.T) {
 	m := statsModel()
-	m.stats, m.statsID, m.hasStats = container.Stats{CPUUtilization: 0.9, MemoryLimitBytes: 1}, "other", true
-	next, _ := m.Update(statsMsg{gen: 1, id: "web", err: container.ErrNotRunning})
+	m.setContainers([]container.Container{
+		{ID: "web", Name: "web", State: "running", Image: "img"},
+		{ID: "other", Name: "other", State: "running", Image: "img"},
+	})
+	m = selectNamed(m, "web")
+	// the cache holds a good sample of ANOTHER container only
+	next, _ := m.Update(statsMsg{gen: 1, id: "other", stats: container.Stats{CPUUtilization: 0.9, MemoryLimitBytes: 1}})
+	m = next.(model)
+	next, _ = m.Update(statsMsg{gen: 1, id: "web", err: container.ErrNotRunning})
 	out := next.(model).View()
 	if strings.Contains(out, "90.0%") {
 		t.Error("showing another container's last sample")
@@ -3178,7 +3150,7 @@ func TestVolumeConfirmCancelAndIgnoredKeys(t *testing.T) {
 	}
 	for name, k := range map[string]tea.Msg{
 		"x": key("x"), "enter": tea.KeyMsg{Type: tea.KeyEnter}, "tab": tea.KeyMsg{Type: tea.KeyTab}, "space": spaceKey(),
-		"down": tea.KeyMsg{Type: tea.KeyDown}, "d": key("d"), "p": key("p"), "v": key("v"), "]": key("]"), "[": key("["), "right": tea.KeyMsg{Type: tea.KeyRight}, "?": key("?"), "q": key("q"), "Y": key("Y"),
+		"down": tea.KeyMsg{Type: tea.KeyDown}, "d": key("d"), "p": key("p"), "v": key("v"), "]": key("]"), "[": key("["), "?": key("?"), "q": key("q"), "Y": key("Y"),
 	} {
 		m := open()
 		cursor := m.volumeTable.Cursor()
@@ -4709,12 +4681,12 @@ func effectCases() map[string]effectCase {
 				t.Errorf("2 must focus panel 2 (focus=%d)", a.focus)
 			}
 		}},
-		"Global|h / ←": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
+		"Global|h": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
 			if a.focus != paneInfo {
 				t.Errorf("h from panel 1 wraps to panel 3 (focus=%d)", a.focus)
 			}
 		}},
-		"Global|l / →": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
+		"Global|l": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
 			if a.focus != paneImages {
 				t.Errorf("l from panel 1 goes to panel 2 (focus=%d)", a.focus)
 			}
@@ -5885,71 +5857,6 @@ func TestConfigNeverRunsTheRealCLIWhenNotInjected(t *testing.T) {
 	}
 }
 
-// --- colorizeJSONLine ---
-
-func TestColorizeJSONLineNeverChangesTheVisibleText(t *testing.T) {
-	withANSI256(t)
-	lines := []string{
-		`[`, `]`, `{`, `}`, `  },`, `  ],`, `{}`, `[]`, `  "a": {},`, `  "a": [],`, ``, `    `,
-		`  "key": "value",`,
-		`  "key": "value"`,
-		`    "with \"quote\"": "x\"y: z, {w}",`,
-		`    "colon: inside": "v: a:b",`,
-		`    "esc\\": "ends with backslash\\",`,
-		`    "n": 12,`, `    "n": -12,`, `    "n": 0.5,`, `    "n": -1.5e+10,`, `    "n": 3E-2`,
-		`    "t": true,`, `    "f": false,`, `    "z": null`,
-		`      "plain string element",`,
-		`      42,`,
-		`  "unicode ñ ✓": "ü 日本語",`,
-		`  "unterminated: "abc`,
-		`  garbage ?? here`,
-	}
-	for _, l := range lines {
-		if got := ansi.Strip(colorizeJSONLine(l)); got != l {
-			t.Errorf("visible text changed: %q -> %q", l, got)
-		}
-	}
-}
-
-func TestColorizeJSONLineStylesKeysStringsNumbersLiteralsAndPunctuation(t *testing.T) {
-	withANSI256(t)
-	sty := func(c, s string) string { return lipgloss.NewStyle().Foreground(lipgloss.Color(c)).Render(s) }
-	key, str, num, lit, punct := "75", "114", "180", "203", "240"
-	cases := []struct {
-		line string
-		want []string
-	}{
-		{`  "k": "v",`, []string{sty(key, `"k"`), sty(punct, ":"), sty(str, `"v"`), sty(punct, ",")}},
-		{`  "a\"b: c": "x\"y: z"`, []string{sty(key, `"a\"b: c"`), sty(str, `"x\"y: z"`)}},
-		{`  "n": -1.5e+3,`, []string{sty(key, `"n"`), sty(num, "-1.5e+3"), sty(punct, ",")}},
-		{`  "n": 7`, []string{sty(num, "7")}},
-		{`  "t": true,`, []string{sty(lit, "true")}},
-		{`  "t": false`, []string{sty(lit, "false")}},
-		{`  "t": null`, []string{sty(lit, "null")}},
-		{`  "m": [`, []string{sty(key, `"m"`), sty(punct, "[")}},
-		{`  },`, []string{sty(punct, "}"), sty(punct, ",")}},
-		{`    "elem",`, []string{sty(str, `"elem"`)}},
-		{`  "e": {}`, []string{sty(punct, "{"), sty(punct, "}")}},
-	}
-	for _, c := range cases {
-		got := colorizeJSONLine(c.line)
-		for _, w := range c.want {
-			if !strings.Contains(got, w) {
-				t.Errorf("%q: missing %q in %q", c.line, w, got)
-			}
-		}
-	}
-	if strings.Contains(colorizeJSONLine(`  "k": "v"`), sty(key, `"v"`)) {
-		t.Error("a string value must not use the key color")
-	}
-	if !strings.HasPrefix(colorizeJSONLine(`    "k": 1`), "    ") {
-		t.Error("indentation must stay unstyled and in place")
-	}
-	if len(map[string]bool{key: true, str: true, num: true, lit: true, punct: true}) != 5 {
-		t.Fatal("colors must be distinct")
-	}
-}
-
 // --- menu ---
 
 func TestMenuMentionsConfigWhereContainerTabsAreListed(t *testing.T) {
@@ -6721,7 +6628,7 @@ func TestMenuEnterOnNextTabFromVolumesGoesToNetworksAndLoads(t *testing.T) {
 
 // --- lazygit-style panel navigation ---
 //
-// h/left/shift+tab and l/right/tab move the focus between the three panels
+// h/shift+tab and l/tab move the focus between the three panels
 // (wrapping), 1/2/3/0 jump, esc goes back from the details panel, and [ / ]
 // are the only tab keys.
 
@@ -6731,8 +6638,8 @@ type navKey struct {
 }
 
 var (
-	navPrevKeys = []navKey{{"left", kt(tea.KeyLeft)}, {"h", key("h")}, {"shift+tab", kt(tea.KeyShiftTab)}}
-	navNextKeys = []navKey{{"right", kt(tea.KeyRight)}, {"l", key("l")}, {"tab", kt(tea.KeyTab)}}
+	navPrevKeys = []navKey{{"h", key("h")}, {"shift+tab", kt(tea.KeyShiftTab)}}
+	navNextKeys = []navKey{{"l", key("l")}, {"tab", kt(tea.KeyTab)}}
 	pane2Tabs3  = []pane2Tab{tabImages, tabVolumes, tabNetworks}
 )
 
@@ -6858,6 +6765,143 @@ func TestLeftRightAreNotTabKeysAnywhere(t *testing.T) {
 	}
 }
 
+// arrowKeys are the keys that used to move the focus between panels. They have
+// no binding now: pressing them must be a no-op everywhere.
+var arrowKeys = []navKey{{"left", kt(tea.KeyLeft)}, {"right", kt(tea.KeyRight)}}
+
+// longArrowFixture fills the logs and the Config viewports with lines much
+// wider than the pane, so they are wrapped and have a scrollbar.
+func longArrowFixture(t *testing.T, p2 pane2Tab, ct string, open bool) navFix {
+	t.Helper()
+	fx := navModel(t, p2, ct, open)
+	long := strings.Repeat("0123456789abcdef ", 30)
+	var lines []string
+	for i := 0; i < 80; i++ {
+		lines = append(lines, fmt.Sprintf("%d %s", i, long))
+	}
+	fx.m.appendLogs(lines)
+	fx.m.logsViewport.SetYOffset(7)
+	var cfg strings.Builder
+	cfg.WriteString("{\n")
+	for i := 0; i < 80; i++ {
+		fmt.Fprintf(&cfg, "  \"key%d\": \"%s\",\n", i, long)
+	}
+	cfg.WriteString("  \"end\": 1\n}")
+	fx.m.applyConfig(fx.m.cfgID, cfg.String(), nil)
+	fx.m.cfgViewport.SetYOffset(5)
+	return fx
+}
+
+func TestArrowKeysAreNotPanelNavigation(t *testing.T) {
+	for _, p2 := range pane2Tabs3 {
+		for _, ct := range containerTabs {
+			for _, open := range []bool{false, true} {
+				fx := longArrowFixture(t, p2, ct, open)
+				for from := pane(0); from < paneCount; from++ {
+					for _, k := range arrowKeys {
+						name := fmt.Sprintf("pane2=%d/tab=%s/open=%v/from=%d/%s", p2, ct, open, from, k.name)
+						t.Run(name, func(t *testing.T) {
+							base := fx.m
+							base.focusPane(from)
+							got, cmd := press(t, base, k.msg)
+							if got.focus != from || visibleTableFocused(got) != from {
+								t.Errorf("focus changed from %d to %d (table focus %d) with key %s", from, got.focus, visibleTableFocused(got), k.name)
+							}
+							if got.pane2 != base.pane2 || got.containerTab != base.containerTab || got.source != base.source {
+								t.Errorf("pane2/tab/source changed with key %s", k.name)
+							}
+							if cmd != nil {
+								t.Errorf("key %s returned a command", k.name)
+							}
+							if a, b := fx.snap(base), fx.snap(got); !reflect.DeepEqual(a, b) {
+								t.Errorf("state changed:\nbefore %+v\nafter  %+v", a, b)
+							}
+							if base.View() != got.View() {
+								t.Errorf("View changed with key %s", k.name)
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestArrowKeysNeverScrollLogsOrConfigHorizontally(t *testing.T) {
+	for _, ct := range []string{containerLogsTab, containerConfigTab} {
+		fx := longArrowFixture(t, tabImages, ct, false)
+		fx.m.focusPane(paneInfo)
+		if ct == containerLogsTab && fx.m.logsViewport.TotalLineCount() <= fx.m.logsViewport.Height {
+			t.Fatal("setup: logs must overflow the viewport")
+		}
+		if ct == containerConfigTab && fx.m.cfgViewport.TotalLineCount() <= fx.m.cfgViewport.Height {
+			t.Fatal("setup: config must overflow the viewport")
+		}
+		view := fx.m.View()
+		cur := fx.m
+		for i := 0; i < 5; i++ {
+			for _, k := range arrowKeys {
+				var cmd tea.Cmd
+				cur, cmd = press(t, cur, k.msg)
+				if cmd != nil {
+					t.Errorf("%s: %s returned a command", ct, k.name)
+				}
+			}
+		}
+		if cur.View() != view {
+			t.Errorf("%s: View changed after pressing the arrows", ct)
+		}
+		if cur.focus != paneInfo || cur.logsViewport.YOffset != fx.m.logsViewport.YOffset || cur.cfgViewport.YOffset != fx.m.cfgViewport.YOffset {
+			t.Errorf("%s: focus=%d offsets %d/%d", ct, cur.focus, cur.logsViewport.YOffset, cur.cfgViewport.YOffset)
+		}
+	}
+}
+
+func TestArrowKeysAreInertWithMenuFilterAndConfirm(t *testing.T) {
+	ms := menuModels(t)
+	for _, name := range []string{"containers", "images", "details-cont"} {
+		m := openMenu(t, ms[name])
+		m, _ = press(t, m, key("/"))
+		m = typeText(t, m, "ab")
+		for _, k := range arrowKeys {
+			got, cmd := press(t, m, k.msg)
+			if got.menu == nil || got.menu.filter != "ab" || !got.menu.filtering || got.focus != m.focus || cmd != nil {
+				t.Errorf("%s: %s in the menu filter changed something (filter=%q)", name, k.name, got.menu.filter)
+			}
+		}
+	}
+	fi := &fakeImages{all: sampleImages()}
+	m, _ := press(t, selectImage(imagesModel(fi), sampleImages()[1].Reference), key("d"))
+	if m.confirm == nil {
+		t.Fatal("setup: confirm expected")
+	}
+	for _, k := range arrowKeys {
+		got, cmd := press(t, m, k.msg)
+		if got.confirm == nil || got.focus != m.focus || cmd != nil {
+			t.Errorf("%s with a confirm open changed something", k.name)
+		}
+	}
+}
+
+func TestMenuNeverPresentsArrowsAsNavigation(t *testing.T) {
+	for name, m := range menuModels(t) {
+		for _, it := range buildMenuItems(m, "") {
+			if it.header {
+				continue
+			}
+			text := strings.ToLower(it.cmd.keys + " " + it.cmd.desc)
+			for _, bad := range []string{"←", "→", "left", "right"} {
+				if strings.Contains(text, bad) {
+					t.Errorf("%s: row %q %q mentions %q", name, it.cmd.keys, it.cmd.desc, bad)
+				}
+			}
+		}
+		if strings.ContainsAny(menuText(openMenu(t, m)), "←→") {
+			t.Errorf("%s: the open menu draws an arrow glyph", name)
+		}
+	}
+}
+
 func TestPanelKeysNeverScrollTheDetailsViewports(t *testing.T) {
 	for _, ct := range []string{containerLogsTab, containerConfigTab} {
 		fx := navModel(t, tabImages, ct, false)
@@ -6866,7 +6910,7 @@ func TestPanelKeysNeverScrollTheDetailsViewports(t *testing.T) {
 		if ct == containerLogsTab && before.LogOff == 0 || ct == containerConfigTab && before.CfgOff == 0 {
 			t.Fatalf("%s: setup must leave the viewport scrolled (%+v)", ct, before.LogOff)
 		}
-		for _, k := range []tea.Msg{key("h"), key("l"), kt(tea.KeyLeft), kt(tea.KeyRight)} {
+		for _, k := range []tea.Msg{key("h"), key("l")} {
 			got, _ := press(t, fx.m, k)
 			if got.focus == paneInfo {
 				t.Errorf("%s: %v must leave the details panel", ct, k)
@@ -7069,7 +7113,7 @@ func TestBracketsInDetailsFollowWhatItShows(t *testing.T) {
 
 var allNavKeys = []navKey{
 	{"h", key("h")}, {"l", key("l")}, {"1", key("1")}, {"2", key("2")}, {"3", key("3")}, {"0", key("0")},
-	{"left", kt(tea.KeyLeft)}, {"right", kt(tea.KeyRight)}, {"tab", kt(tea.KeyTab)}, {"shift+tab", kt(tea.KeyShiftTab)},
+	{"tab", kt(tea.KeyTab)}, {"shift+tab", kt(tea.KeyShiftTab)},
 	{"[", key("[")}, {"]", key("]")},
 }
 
@@ -7148,7 +7192,7 @@ func TestMenuListsPanelNavigationAndNoArrowTabs(t *testing.T) {
 				t.Errorf("%s: leftover arrow row %q %q", name, c.keys, c.desc)
 			}
 		}
-		for _, k := range []string{"h / ←", "l / →", "tab", "shift+tab", "1 2 3 / 0"} {
+		for _, k := range []string{"h", "l", "tab", "shift+tab", "1 2 3 / 0"} {
 			if !hasKeys(m, k) {
 				t.Errorf("%s: Global lacks %q", name, k)
 			}
@@ -7170,5 +7214,919 @@ func TestMenuListsPanelNavigationAndNoArrowTabs(t *testing.T) {
 		if !it.header && it.cmd.keys == "1 2 3 / 0" && it.enabled {
 			t.Error("the jump row must be disabled on panel 2")
 		}
+	}
+}
+
+func TestKeepCursor(t *testing.T) {
+	names := []string{"a", "b", "c"}
+	cases := []struct {
+		name    string
+		names   []string
+		prev    string
+		hadPrev bool
+		idx     int
+		want    int
+	}{
+		{"follows the selected name", names, "c", true, 0, 2},
+		{"name gone: keeps the index", names, "zzz", true, 1, 1},
+		{"name gone and index past the end: clamps", names, "zzz", true, 9, 2},
+		{"no previous selection: keeps the index", names, "", false, 1, 1},
+		{"negative index clamps to the first row", names, "", false, -4, 0},
+		{"empty list is row 0", nil, "a", true, 5, 0},
+		{"a name beats the index", names, "a", true, 2, 0},
+	}
+	for _, c := range cases {
+		if got := keepCursor(c.names, c.prev, c.hadPrev, c.idx); got != c.want {
+			t.Errorf("%s: keepCursor = %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+// fakeStatsCLI answers getStats from a table and records every call, so the
+// stats loop is driven without the real CLI and without sleeping.
+type fakeStatsCLI struct {
+	calls []string
+	res   map[string]fakeStatsRes
+}
+
+type fakeStatsRes struct {
+	stats container.Stats
+	err   error
+}
+
+func (f *fakeStatsCLI) get(id string) (container.Stats, error) {
+	f.calls = append(f.calls, id)
+	r := f.res[id]
+	return r.stats, r.err
+}
+
+func goodStats(id string, cpu float64, memGiB uint64) container.Stats {
+	return container.Stats{ID: id, CPUUtilization: cpu, MemoryUsageBytes: memGiB << 30, MemoryLimitBytes: 8 << 30}
+}
+
+// statsLoopModel is a model showing the Stats tab of the first id, with a
+// fake CLI and a fake clock (*clock moves only when the test says so).
+func statsLoopModel(ids ...string) (model, *fakeStatsCLI, *time.Time) {
+	m := newTestModel()
+	var cs []container.Container
+	for _, id := range ids {
+		cs = append(cs, container.Container{ID: id, Name: id, State: "running", Image: "img"})
+	}
+	m.setContainers(cs)
+	m.containerTab = containerStatsTab
+	m.source = paneContainers
+	f := &fakeStatsCLI{res: map[string]fakeStatsRes{}}
+	m.getStats = f.get
+	clock := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return clock }
+	return m, f, &clock
+}
+
+// drain runs a command (and the commands of a batch) and returns the messages.
+func drain(cmd tea.Cmd) []tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	if b, ok := msg.(tea.BatchMsg); ok {
+		var out []tea.Msg
+		for _, c := range b {
+			out = append(out, drain(c)...)
+		}
+		return out
+	}
+	if msg == nil {
+		return nil
+	}
+	return []tea.Msg{msg}
+}
+
+// statsMsgs keeps the stats messages (answers and retry ticks) of msgs.
+func statsMsgs(msgs []tea.Msg) []tea.Msg {
+	var out []tea.Msg
+	for _, x := range msgs {
+		switch x.(type) {
+		case statsMsg, statsTickMsg:
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// feedStats sends msgs through Update and returns the model and the stats messages
+// that the resulting commands produce (one round only).
+func feedStats(m model, msgs []tea.Msg) (model, []tea.Msg) {
+	var next []tea.Msg
+	for _, x := range msgs {
+		n, cmd := m.Update(x)
+		m = n.(model)
+		next = append(next, statsMsgs(drain(cmd))...)
+	}
+	return m, next
+}
+
+func TestStatsGoodSampleFetchesNextImmediately(t *testing.T) {
+	m, f, _ := statsLoopModel("web")
+	f.res["web"] = fakeStatsRes{stats: goodStats("web", 0.5, 1)}
+
+	msgs := statsMsgs(drain(m.startStats()))
+	if len(msgs) != 1 || len(f.calls) != 1 {
+		t.Fatalf("start: msgs=%v calls=%v, want one request", msgs, f.calls)
+	}
+	// the answer's command must be the next fetch, not a pause
+	n, cmd := m.Update(msgs[0])
+	m = n.(model)
+	if len(f.calls) != 1 {
+		t.Fatalf("a second request started before the command ran: %v", f.calls)
+	}
+	next := statsMsgs(drain(cmd))
+	if len(next) != 1 {
+		t.Fatalf("one command, one message expected, got %v", next)
+	}
+	if _, ok := next[0].(statsMsg); !ok {
+		t.Errorf("after a good sample the next message is %T, want statsMsg (immediate fetch)", next[0])
+	}
+	if len(f.calls) != 2 {
+		t.Errorf("fetch calls after a good sample = %d, want 2 (immediate next sample)", len(f.calls))
+	}
+}
+
+func TestStatsFailureKeepsRetryDelayAndRecovers(t *testing.T) {
+	for name, fail := range map[string]error{
+		"not running":   container.ErrNotRunning,
+		"generic error": errors.New("boom"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, f, _ := statsLoopModel("web")
+			f.res["web"] = fakeStatsRes{err: fail}
+			msgs := statsMsgs(drain(m.startStats()))
+			calls := len(f.calls)
+			var next []tea.Msg
+			m, next = feedStats(m, msgs)
+			if len(next) != 1 {
+				t.Fatalf("messages after a failed sample: %v", next)
+			}
+			if _, ok := next[0].(statsTickMsg); !ok {
+				t.Errorf("after a failed sample the next message is %T, want statsTickMsg (hot-loop guard)", next[0])
+			}
+			if len(f.calls) != calls {
+				t.Errorf("a failed sample must not fetch again at once: calls %d -> %d", calls, len(f.calls))
+			}
+			// the container comes back: tick -> fetch -> good sample -> live
+			f.res["web"] = fakeStatsRes{stats: goodStats("web", 0.5, 1)}
+			m, next = feedStats(m, next)
+			if len(next) != 1 {
+				t.Fatalf("tick must start exactly one fetch, got %v", next)
+			}
+			if _, ok := next[0].(statsMsg); !ok {
+				t.Fatalf("tick produced %T, want statsMsg", next[0])
+			}
+			m, _ = feedStats(m, next)
+			out := m.View()
+			if !strings.Contains(out, "live") || !strings.Contains(out, "50.0%") || strings.Contains(out, "waiting for it") {
+				t.Errorf("did not recover:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestStatsCacheShownInstantlyWhenComingBack(t *testing.T) {
+	m, f, _ := statsLoopModel("a", "b")
+	f.res["a"] = fakeStatsRes{stats: goodStats("a", 0.25, 1)}
+	f.res["b"] = fakeStatsRes{stats: goodStats("b", 0.75, 3)}
+	m = selectNamed(m, "a")
+
+	// sample A
+	m, _ = feedStats(m, statsMsgs(drain(m.startStats())))
+	if out := m.View(); !strings.Contains(out, "25.0%") || !strings.Contains(out, "live") {
+		t.Fatalf("A not live:\n%s", out)
+	}
+
+	// A -> B: no cache for B yet
+	n, cmd := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = n.(model)
+	if selectedName(m) != "b" {
+		t.Fatalf("selected %s, want b", selectedName(m))
+	}
+	out := m.View()
+	if !strings.Contains(out, "Loading stats") || strings.Contains(out, "25.0%") {
+		t.Errorf("B without cache must show Loading and never A's numbers:\n%s", out)
+	}
+	m, _ = feedStats(m, statsMsgs(drain(cmd)))
+	if out := m.View(); !strings.Contains(out, "75.0%") || strings.Contains(out, "25.0%") {
+		t.Errorf("B view wrong:\n%s", out)
+	}
+
+	// B -> A: cached numbers at once, marked as updating, and a fetch for A
+	f.calls = nil
+	n, cmd = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m = n.(model)
+	out = m.View()
+	if strings.Contains(out, "Loading stats") || !strings.Contains(out, "25.0%") || !strings.Contains(out, "updating") {
+		t.Errorf("back on A: want cached numbers + updating marker at once:\n%s", out)
+	}
+	if strings.Contains(out, "75.0%") {
+		t.Errorf("B's numbers under A:\n%s", out)
+	}
+	answers := statsMsgs(drain(cmd))
+	if len(f.calls) != 1 || f.calls[0] != "a" {
+		t.Errorf("fetches on return = %v, want one for a", f.calls)
+	}
+	m, _ = feedStats(m, answers)
+	out = m.View()
+	if !strings.Contains(out, "live") || strings.Contains(out, "updating") || !strings.Contains(out, "25.0%") {
+		t.Errorf("after A's fresh answer want live and no marker:\n%s", out)
+	}
+}
+
+func TestStatsAgeUsesInjectedClock(t *testing.T) {
+	m, f, clock := statsLoopModel("web")
+	f.res["web"] = fakeStatsRes{stats: goodStats("web", 0.5, 1)}
+	m, _ = feedStats(m, statsMsgs(drain(m.startStats())))
+
+	*clock = clock.Add(12 * time.Second)
+	m.startStats() // e.g. coming back to the tab: fetch pending, nothing answered yet
+	out := m.View()
+	if !strings.Contains(out, "updating") || !strings.Contains(out, "12s ago") || !strings.Contains(out, "50.0%") {
+		t.Errorf("cached sample marker:\n%s", out)
+	}
+
+	// older than 10 s and the container is not running: notice + age + numbers
+	*clock = clock.Add(18 * time.Second)
+	n, _ := m.Update(statsMsg{gen: m.statsGen, id: "web", err: container.ErrNotRunning})
+	out = n.(model).View()
+	for _, want := range []string{"Container not running, waiting for it...", "showing last sample", "30s ago", "50.0%"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("notice missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "updating") || strings.Contains(out, "live") {
+		t.Errorf("notice must replace the footer:\n%s", out)
+	}
+}
+
+func TestStatsCacheIsBounded(t *testing.T) {
+	m, _, _ := statsLoopModel("a", "b", "c")
+	m = selectNamed(m, "a")
+	m.statsGen = 1
+	for _, id := range []string{"a", "b", "c"} {
+		m, _ = feedStats(m, []tea.Msg{statsMsg{gen: 1, id: id, stats: goodStats(id, 0.1, 1)}})
+	}
+	if len(m.statsCache) != 3 {
+		t.Fatalf("cache len = %d, want 3", len(m.statsCache))
+	}
+	// an answer for a container that is not in the list is not stored
+	m, _ = feedStats(m, []tea.Msg{statsMsg{gen: 1, id: "ghost", stats: goodStats("ghost", 0.1, 1)}})
+	if _, ok := m.statsCache["ghost"]; ok || len(m.statsCache) != 3 {
+		t.Errorf("unknown container cached: %v", m.statsCache)
+	}
+	m.setContainers([]container.Container{{ID: "a", Name: "a", State: "running", Image: "img"}})
+	if _, ok := m.statsCache["a"]; !ok || len(m.statsCache) != 1 {
+		t.Errorf("cache after shrinking the list = %v, want only a", m.statsCache)
+	}
+}
+
+func TestStatsStaleAndHiddenAnswersAreIgnored(t *testing.T) {
+	m, f, _ := statsLoopModel("web")
+	f.res["web"] = fakeStatsRes{stats: goodStats("web", 0.5, 1)}
+	m.statsGen = 3
+
+	n, cmd := m.Update(statsMsg{gen: 2, id: "web", stats: goodStats("web", 0.9, 1)})
+	m = n.(model)
+	if cmd != nil || len(m.statsCache) != 0 || len(f.calls) != 0 {
+		t.Errorf("stale answer: cmd=%v cache=%v calls=%v", cmd != nil, m.statsCache, f.calls)
+	}
+
+	m.containerTab = containerInfoTab
+	n, cmd = m.Update(statsMsg{gen: 3, id: "web", stats: goodStats("web", 0.5, 1)})
+	if cmd != nil || len(f.calls) != 0 {
+		t.Errorf("hidden tab must not issue a fetch: cmd=%v calls=%v", cmd != nil, f.calls)
+	}
+	n, cmd = n.Update(statsMsg{gen: 3, id: "web", err: container.ErrNotRunning})
+	if cmd != nil {
+		t.Error("hidden tab must not schedule a retry either")
+	}
+}
+
+func TestStatsViewKeepsTerminalSize(t *testing.T) {
+	sizes := [][2]int{{40, 10}, {80, 24}, {120, 40}, {200, 60}}
+	for _, sz := range sizes {
+		w, h := sz[0], sz[1]
+		m, f, clock := statsLoopModel("a", "b")
+		f.res["a"] = fakeStatsRes{stats: goodStats("a", 0.25, 1)}
+		n, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+		m = selectNamed(n.(model), "a")
+		check := func(name string) {
+			out := m.View()
+			if lipgloss.Width(out) != w || lipgloss.Height(out) != h {
+				t.Errorf("%dx%d %s: size %dx%d", w, h, name, lipgloss.Width(out), lipgloss.Height(out))
+			}
+		}
+		check("loading")
+		m, _ = feedStats(m, statsMsgs(drain(m.startStats())))
+		check("live")
+		*clock = clock.Add(15 * time.Second)
+		m.startStats()
+		check("cached/updating")
+		n, _ = m.Update(statsMsg{gen: m.statsGen, id: "a", err: container.ErrNotRunning})
+		m = n.(model)
+		check("notice")
+	}
+}
+
+// --- Config tab: mouse selection and copy -------------------------------
+
+// cfgSel is a Config tab model (valkey selected) whose clipboard records what
+// it receives. lines are the raw formatted JSON lines on screen.
+type cfgSel struct {
+	m      model
+	copied *[]string
+	lines  []string
+	x0, y0 int
+}
+
+func newCfgSel(t *testing.T, w, h int) cfgSel {
+	t.Helper()
+	m := configModel(t, &fakeDetails{}, w, h)
+	copied := &[]string{}
+	m.copy = func(s string) error { *copied = append(*copied, s); return nil }
+	x0, y0 := m.logOrigin()
+	return cfgSel{m: m, copied: copied, lines: strings.Split(fakeConfigText("valkey.deploy", 40), "\n"), x0: x0, y0: y0}
+}
+
+// cell is the screen cell of column col of raw line line, for the current width and scroll.
+func (c cfgSel) cell(line, col int) (int, int) {
+	w := c.m.cfgViewport.Width
+	row := 0
+	for _, l := range c.lines[:line] {
+		row += max(1, (len(l)+w-1)/w)
+	}
+	row += col / w
+	return c.x0 + col%w, c.y0 + row - c.m.cfgViewport.YOffset
+}
+
+// want is the text expected from a selection from (l1,c1) to (l2,c2), both
+// ends included, as columns of the raw (unwrapped) lines.
+func (c cfgSel) want(l1, c1, l2, c2 int) string {
+	var out []string
+	for l := l1; l <= l2; l++ {
+		s := c.lines[l]
+		if l == l2 {
+			s = s[:min(len(s), c2+1)]
+		}
+		if l == l1 {
+			s = s[min(len(s), c1):]
+		}
+		out = append(out, strings.TrimRight(s, " "))
+	}
+	return strings.Join(out, "\n")
+}
+
+// drag presses at (l1,c1), moves to (l2,c2) and releases there.
+func (c *cfgSel) drag(l1, c1, l2, c2 int) {
+	x1, y1 := c.cell(l1, c1)
+	x2, y2 := c.cell(l2, c2)
+	var cmds []tea.Cmd
+	c.m, cmds = send(c.m, click(x1, y1), motion(x2, y2), release(x2, y2))
+	c.m = finish(c.m, cmds)
+}
+
+// press and move start a drag that is still in flight.
+func (c *cfgSel) pressMove(l1, c1, l2, c2 int) {
+	x1, y1 := c.cell(l1, c1)
+	x2, y2 := c.cell(l2, c2)
+	c.m, _ = send(c.m, click(x1, y1), motion(x2, y2))
+}
+
+// highlighted returns, per screen row, the text drawn in reverse video.
+func highlighted(m model) map[int]string {
+	out := map[int]string{}
+	for y, line := range strings.Split(m.View(), "\n") {
+		if i := strings.Index(line, sgrReverse); i >= 0 {
+			rest := line[i+len(sgrReverse):]
+			if j := strings.Index(rest, sgrNoReverse); j >= 0 {
+				out[y] = rest[:j]
+			}
+		}
+	}
+	return out
+}
+
+func (c cfgSel) onlyCopied(t *testing.T, want string) {
+	t.Helper()
+	if len(*c.copied) != 1 || (*c.copied)[0] != want {
+		t.Fatalf("copied %q, want one copy of %q", *c.copied, want)
+	}
+}
+
+func TestConfigDragCopiesSingleRow(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 8) // `id":`
+	c.onlyCopied(t, c.want(2, 5, 2, 8))
+	if got := (*c.copied)[0]; got != `id":` {
+		t.Errorf("copied %q", got)
+	}
+}
+
+func TestConfigDragCopiesSeveralLines(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 4, 5, 9)
+	c.onlyCopied(t, c.want(2, 4, 5, 9))
+	if n := strings.Count((*c.copied)[0], "\n"); n != 3 {
+		t.Errorf("newlines = %d, want 3", n)
+	}
+}
+
+func TestConfigDragJoinsWrappedRowsWithoutNewline(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	env := c.lines[3]
+	if len(env) < 400 {
+		t.Fatalf("env line too short: %d", len(env))
+	}
+	c.drag(3, 10, 3, 300) // spans five wrapped rows of one JSON line
+	c.onlyCopied(t, env[10:301])
+	if strings.Contains((*c.copied)[0], "\n") {
+		t.Error("a soft wrap must not become a newline")
+	}
+}
+
+func TestConfigDragFromWrappedRowIntoNextLine(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(3, 380, 4, 6)
+	c.onlyCopied(t, c.want(3, 380, 4, 6))
+	if strings.Count((*c.copied)[0], "\n") != 1 {
+		t.Errorf("want exactly one real line break: %q", (*c.copied)[0])
+	}
+}
+
+func TestConfigDragBackwardsCopiesSameText(t *testing.T) {
+	fwd := newCfgSel(t, 120, 40)
+	fwd.drag(2, 5, 4, 7)
+	bwd := newCfgSel(t, 120, 40)
+	bwd.drag(4, 7, 2, 5)
+	if len(*fwd.copied) != 1 || len(*bwd.copied) != 1 || (*fwd.copied)[0] != (*bwd.copied)[0] || (*bwd.copied)[0] != bwd.want(2, 5, 4, 7) {
+		t.Errorf("forward %q backward %q", *fwd.copied, *bwd.copied)
+	}
+}
+
+func TestConfigDragKeepsIndentation(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 0, 2, 12)
+	c.onlyCopied(t, "    \"id\": \"va")
+	c2 := newCfgSel(t, 120, 40)
+	c2.drag(2, 0, 3, 3) // starts on indentation, ends on indentation of the next line
+	c2.onlyCopied(t, c2.want(2, 0, 3, 3))
+	if !strings.HasPrefix((*c2.copied)[0], "    ") {
+		t.Errorf("indentation lost: %q", (*c2.copied)[0])
+	}
+}
+
+func TestConfigDragTrimsTrailingSpacesAndStaysPlain(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(0, 0, 3, 5)
+	if len(*c.copied) != 1 {
+		t.Fatalf("copies = %q, want one", *c.copied)
+	}
+	got := (*c.copied)[0]
+	if got != ansi.Strip(got) || strings.Contains(got, "\x1b") {
+		t.Errorf("copied text carries ANSI codes: %q", got)
+	}
+	for _, l := range strings.Split(got, "\n") {
+		if l != strings.TrimRight(l, " ") {
+			t.Errorf("trailing spaces in %q", l)
+		}
+	}
+	if got != c.want(0, 0, 3, 5) {
+		t.Errorf("copied %q", got)
+	}
+}
+
+func TestConfigSelectionIsHighlightedWithUnchangedText(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.m.focusPane(paneInfo) // the focus border differs; compare with the same focus
+	before := ansi.Strip(c.m.View())
+	c.pressMove(2, 5, 2, 12) // in flight: nothing copied yet
+	if len(*c.copied) != 0 {
+		t.Fatalf("copied before release: %q", *c.copied)
+	}
+	hl := highlighted(c.m)
+	_, y := c.cell(2, 5)
+	if len(hl) != 1 || hl[y] != `id": "va` {
+		t.Errorf("highlight = %q, want row %d to show %q", hl, y, `id": "va`)
+	}
+	if got := ansi.Strip(c.m.View()); got != before {
+		t.Errorf("highlight changed the visible text")
+	}
+	// finished drag: still highlighted
+	x2, y2 := c.cell(2, 12)
+	c.m, _ = send(c.m, release(x2, y2))
+	if hl := highlighted(c.m); hl[y] != `id": "va` {
+		t.Errorf("highlight after release = %q", hl)
+	}
+}
+
+func TestConfigHighlightCoversWrappedRowsAndLines(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.pressMove(3, 70, 4, 6) // last cells of row 1 of env, the rest of env, start of "flags"
+	hl := highlighted(c.m)
+	var rows []int
+	for y := range hl {
+		rows = append(rows, y)
+	}
+	sort.Ints(rows)
+	if len(rows) < 6 {
+		t.Fatalf("expected the wrapped rows and the next line highlighted, got %v", hl)
+	}
+	var joined strings.Builder
+	for i, y := range rows {
+		if i > 0 && ansi.Strip(hl[y]) != hl[y] {
+			t.Errorf("highlight carries colors: %q", hl[y])
+		}
+		joined.WriteString(strings.TrimRight(hl[y], " "))
+		if y == rows[len(rows)-2] {
+			joined.WriteString("\n")
+		}
+	}
+	if got, want := joined.String(), c.want(3, 70, 4, 6); got != want {
+		t.Errorf("highlighted %q\nwant %q", got, want)
+	}
+}
+
+func TestConfigViewKeepsSizeWithSelection(t *testing.T) {
+	withANSI256(t)
+	for _, sz := range [][2]int{{40, 10}, {80, 24}, {120, 40}, {200, 60}} {
+		c := newCfgSel(t, sz[0], sz[1])
+		x2, y2 := c.x0+1, c.y0+1
+		c.m, _ = send(c.m, click(c.x0, c.y0), motion(x2, y2))
+		out := c.m.View()
+		if sz[0] >= 80 && !strings.Contains(out, sgrReverse) { // at 40x10 the panel is too narrow to show text
+			t.Errorf("%dx%d: no highlight", sz[0], sz[1])
+		}
+		lines := strings.Split(out, "\n")
+		if len(lines) != sz[1] {
+			t.Errorf("%dx%d: %d lines", sz[0], sz[1], len(lines))
+		}
+		for i, l := range lines {
+			if lipgloss.Width(l) != sz[0] {
+				t.Errorf("%dx%d: line %d is %d wide", sz[0], sz[1], i, lipgloss.Width(l))
+				break
+			}
+		}
+	}
+}
+
+func TestConfigClickWithoutDragClearsAndCopiesNothing(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.pressMove(2, 5, 2, 12)
+	x, y := c.cell(3, 8)
+	var cmds []tea.Cmd
+	c.m, cmds = send(c.m, click(x, y), release(x, y))
+	c.m = finish(c.m, cmds)
+	if len(*c.copied) != 0 {
+		t.Errorf("copied %q", *c.copied)
+	}
+	if len(highlighted(c.m)) != 0 || c.m.logSel {
+		t.Error("selection must be cleared")
+	}
+	if c.m.focus != paneInfo {
+		t.Errorf("click must focus the details panel, focus = %d", c.m.focus)
+	}
+}
+
+func TestConfigWheelKeepsSelectionOnItsText(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(10, 4, 11, 9)
+	want := c.want(10, 4, 11, 9)
+	c.m, _ = send(c.m, tea.MouseMsg{X: c.x0 + 2, Y: c.y0 + 2, Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress})
+	if c.m.cfgViewport.YOffset == 0 {
+		t.Fatal("the wheel did not scroll")
+	}
+	_, y10 := c.cell(10, 4)
+	_, y11 := c.cell(11, 9)
+	hl := highlighted(c.m)
+	if len(hl) != 2 || hl[y11] == "" {
+		t.Fatalf("highlight %q should follow the text to rows %d..%d", hl, y10, y11)
+	}
+	if got := strings.TrimRight(hl[y10], " ") + "\n" + strings.TrimRight(hl[y11], " "); got != want {
+		t.Errorf("highlighted %q, want %q", got, want)
+	}
+}
+
+func TestConfigKeyScrollKeepsSelection(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(10, 4, 10, 9)
+	c.m, _ = send(c.m, tea.KeyMsg{Type: tea.KeyPgDown})
+	if c.m.cfgViewport.YOffset == 0 {
+		t.Fatal("pgdown did not scroll")
+	}
+	if !c.m.logSel {
+		t.Error("selection lost on key scroll")
+	}
+	c.m, _ = send(c.m, tea.KeyMsg{Type: tea.KeyHome})
+	c.m, _ = send(c.m, tea.KeyMsg{Type: tea.KeyDown})
+	if hl := highlighted(c.m); len(hl) != 1 {
+		t.Errorf("highlight after scrolling back = %q", hl)
+	}
+}
+
+func TestConfigReloadWithSameContentKeepsSelection(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	c.m.applyConfig("valkey.deploy", strings.Join(c.lines, "\n"), nil)
+	if hl := highlighted(c.m); len(hl) != 1 {
+		t.Errorf("identical reload lost the selection: %q", hl)
+	}
+}
+
+// requireSelected fails unless exactly one row is highlighted (a live selection).
+func requireSelected(t *testing.T, m model) {
+	t.Helper()
+	if hl := highlighted(m); len(hl) == 0 || !m.logSel {
+		t.Fatalf("precondition: no live selection (highlight %q, sel=%v)", hl, m.logSel)
+	}
+}
+
+func assertNoSelection(t *testing.T, why string, m model) {
+	t.Helper()
+	if hl := highlighted(m); len(hl) != 0 {
+		t.Errorf("%s: still highlighted %q", why, hl)
+	}
+	if m.logSel || m.logDrag {
+		t.Errorf("%s: selection state left (sel=%v drag=%v)", why, m.logSel, m.logDrag)
+	}
+}
+
+func TestConfigSelectionClearedOnResize(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.pressMove(2, 5, 3, 20)
+	requireSelected(t, c.m)
+	c.m, _ = send(c.m, tea.WindowSizeMsg{Width: 90, Height: 30})
+	assertNoSelection(t, "resize", c.m)
+	x, y := c.x0, c.y0
+	var cmds []tea.Cmd
+	c.m, cmds = send(c.m, release(x+5, y+3))
+	finish(c.m, cmds)
+	if len(*c.copied) != 0 {
+		t.Errorf("a cleared drag copied %q", *c.copied)
+	}
+}
+
+func TestConfigSelectionClearedOnContainerChange(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	requireSelected(t, c.m)
+	c.m = selectNamed(c.m, "buildkit")
+	c.m, _ = send(c.m, struct{}{})
+	assertNoSelection(t, "container change", c.m)
+	// the other container's content arrives and the old container comes back
+	c.m = selectNamed(c.m, "valkey")
+	c.m, _ = send(c.m, struct{}{})
+	assertNoSelection(t, "back to the first container", c.m)
+}
+
+func TestConfigSelectionClearedOnContentChange(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	requireSelected(t, c.m)
+	changed := append([]string(nil), c.lines...)
+	changed[2] = `    "id": "other",`
+	c.m.applyConfig("valkey.deploy", strings.Join(changed, "\n"), nil)
+	assertNoSelection(t, "content change", c.m)
+}
+
+func TestConfigSelectionClearedOnTabChangeAndBack(t *testing.T) {
+	withANSI256(t)
+	for _, tab := range []string{"[", "]"} {
+		c := newCfgSel(t, 120, 40)
+		c.drag(2, 5, 2, 12)
+		requireSelected(t, c.m)
+		c.m.focusPane(paneInfo)
+		c.m, _ = send(c.m, key(tab))
+		if c.m.containerTab == containerConfigTab {
+			t.Fatalf("%s did not leave the Config tab", tab)
+		}
+		assertNoSelection(t, "other tab", c.m)
+		if strings.Contains(c.m.View(), sgrReverse) {
+			t.Errorf("%s: reverse video on another tab", tab)
+		}
+		c.m, _ = send(c.m, key(map[string]string{"[": "]", "]": "["}[tab]))
+		if c.m.containerTab != containerConfigTab {
+			t.Fatalf("not back on Config: %s", c.m.containerTab)
+		}
+		assertNoSelection(t, "back on Config", c.m)
+	}
+}
+
+func TestConfigSelectionClearedWhenDetailsStopShowingContainer(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	requireSelected(t, c.m)
+	c.m.source = paneImages
+	c.m, _ = send(c.m, struct{}{})
+	assertNoSelection(t, "details of an image", c.m)
+	c.m.source = paneContainers
+	c.m, _ = send(c.m, struct{}{})
+	assertNoSelection(t, "details of the container again", c.m)
+}
+
+func TestConfigSelectionClearedWhenMenuOpens(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	requireSelected(t, c.m)
+	c.m, _ = send(c.m, key("?"))
+	if c.m.menu == nil {
+		t.Fatal("menu did not open")
+	}
+	assertNoSelection(t, "menu open", c.m)
+	c.m, _ = send(c.m, key("q"))
+	assertNoSelection(t, "menu closed", c.m)
+}
+
+func TestConfigEscClearsSelectionFirstAndKeepsFocus(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	requireSelected(t, c.m)
+	if c.m.focus != paneInfo {
+		t.Fatalf("focus = %d", c.m.focus)
+	}
+	c.m, _ = send(c.m, tea.KeyMsg{Type: tea.KeyEsc})
+	assertNoSelection(t, "first esc", c.m)
+	if c.m.focus != paneInfo {
+		t.Errorf("the first esc must keep the focus, got %d", c.m.focus)
+	}
+	c.m, _ = send(c.m, tea.KeyMsg{Type: tea.KeyEsc})
+	if c.m.focus != paneContainers {
+		t.Errorf("the second esc must go back to the list, got %d", c.m.focus)
+	}
+}
+
+func TestConfigDragAboveScrollsOneRowPerMotionAndClamps(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.m.cfgViewport.SetYOffset(10)
+	x, y := c.x0+9, c.y0+3
+	c.m, _ = send(c.m, click(x, y))
+	for i := 1; i <= 3; i++ {
+		c.m, _ = send(c.m, motion(c.x0+20, c.y0-i))
+		if got := c.m.cfgViewport.YOffset; got != 10-i {
+			t.Fatalf("motion %d above: offset %d, want %d", i, got, 10-i)
+		}
+	}
+	hl := highlighted(c.m)
+	if _, ok := hl[c.y0]; !ok || len(hl) != 7 { // from the first visible row (offset 7) to the anchor row (13)
+		t.Errorf("selection must reach the first visible row (y=%d): %q", c.y0, hl)
+	}
+}
+
+func TestConfigDragBelowScrollsAndClampsToLastColumn(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	h := c.m.cfgViewport.Height
+	c.m, _ = send(c.m, click(c.x0+3, c.y0+2))
+	for i := 0; i < 3; i++ {
+		c.m, _ = send(c.m, motion(c.x0+1, c.y0+h+i))
+		if got := c.m.cfgViewport.YOffset; got != i+1 {
+			t.Fatalf("motion %d below: offset %d, want %d", i, got, i+1)
+		}
+	}
+	hl := highlighted(c.m)
+	last, ok := hl[c.y0+h-1]
+	if !ok {
+		t.Fatalf("last visible row not highlighted: %q", hl)
+	}
+	screen := strings.Split(ansi.Strip(c.m.View()), "\n")[c.y0+h-1]
+	if !strings.Contains(screen, last) {
+		t.Errorf("last row %q vs %q", last, screen)
+	}
+	var cmds []tea.Cmd
+	c.m, cmds = send(c.m, release(c.x0+1, c.y0+h+5))
+	c.m = finish(c.m, cmds)
+	if len(*c.copied) != 1 || !strings.HasSuffix((*c.copied)[0], strings.TrimRight(last, " ")) {
+		t.Errorf("copied text must end with the full last visible row: %q", *c.copied)
+	}
+}
+
+func TestConfigDragPastRightEdgeClampsToLastColumn(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	x1, y1 := c.cell(2, 4)
+	var cmds []tea.Cmd
+	c.m, cmds = send(c.m, click(x1, y1), motion(c.x0+c.m.cfgViewport.Width+7, y1), release(c.x0+c.m.cfgViewport.Width+7, y1))
+	c.m = finish(c.m, cmds)
+	c.onlyCopied(t, c.want(2, 4, 2, 500))
+}
+
+func TestConfigScrollbarColumnIsNotSelectable(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	w := c.m.cfgViewport.Width
+	var cmds []tea.Cmd
+	c.m, cmds = send(c.m, click(c.x0+w, c.y0+2), motion(c.x0+w+1, c.y0+3), release(c.x0+w+1, c.y0+3))
+	c.m = finish(c.m, cmds)
+	if len(*c.copied) != 0 || c.m.logSel || c.m.logDrag {
+		t.Errorf("a drag that starts on the scrollbar selected %q", *c.copied)
+	}
+}
+
+func TestConfigDragOnInfoAndStatsTabsDoesNothing(t *testing.T) {
+	withANSI256(t)
+	for _, tab := range []string{containerInfoTab, containerStatsTab} {
+		c := newCfgSel(t, 120, 40)
+		c.m.containerTab = tab
+		var cmds []tea.Cmd
+		c.m, cmds = send(c.m, click(c.x0+1, c.y0), motion(c.x0+8, c.y0+1), release(c.x0+8, c.y0+1))
+		c.m = finish(c.m, cmds)
+		if len(*c.copied) != 0 || c.m.logSel || strings.Contains(c.m.View(), sgrReverse) {
+			t.Errorf("%s: drag selected or copied: %q", tab, *c.copied)
+		}
+	}
+}
+
+func TestConfigOriginMatchesScreen(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	lines := strings.Split(c.m.View(), "\n")
+	row := []rune(ansi.Strip(lines[c.y0+2]))
+	if rest := string(row[c.x0:]); !strings.HasPrefix(rest, `    "id": "valkey.deploy"`) {
+		t.Errorf("row %d does not start with the config text at column %d: %q", c.y0+2, c.x0, string(row))
+	}
+	if first := []rune(ansi.Strip(lines[c.y0]))[c.x0]; first != '[' {
+		t.Errorf("first cell = %q, want '['", first)
+	}
+	w := c.m.cfgViewport.Width
+	bar := strings.Split(ansi.Strip(termui.Scrollbar(c.m.cfgViewport.Height, len(c.m.cfgRows), 0)), "\n")
+	if got, want := string(row[c.x0+w]), bar[2]; got != want {
+		t.Errorf("column %d is %q, want the scrollbar glyph %q", c.x0+w, got, want)
+	}
+}
+
+func TestConfigCopyErrorAndMissingClipboardShowNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fn   func(string) error
+		want string
+	}{
+		{"error", func(string) error { return errors.New("boom") }, "Copy failed: boom"},
+		{"nil clipboard", nil, "Copy failed: no clipboard available"},
+	} {
+		c := newCfgSel(t, 120, 40)
+		c.m.copy = tc.fn
+		c.drag(2, 4, 2, 20)
+		if out := ansi.Strip(c.m.View()); !strings.Contains(out, tc.want) {
+			t.Errorf("%s: notice %q missing:\n%s", tc.name, tc.want, out)
+		}
+	}
+}
+
+func TestConfigNoticeShowsInTabBarAndLogsKeepTheirs(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 4, 4, 6)
+	if out := ansi.Strip(c.m.View()); !strings.Contains(out, "Copied 3 lines") {
+		t.Errorf("Config notice missing:\n%s", out)
+	}
+	c.drag(2, 4, 2, 8)
+	if out := ansi.Strip(c.m.View()); !strings.Contains(out, "Copied 1 line") || strings.Contains(out, "Copied 1 lines") {
+		t.Errorf("single line notice wrong:\n%s", out)
+	}
+	// a logs copy still shows on the Logs tab
+	var copied []string
+	m := copyModel(&copied)
+	m.appendLogs([]string{"one", "two"})
+	x0, y0 := m.logOrigin()
+	m, cmds := send(m, click(x0, y0), release(x0+2, y0+1))
+	m = finish(m, cmds)
+	if !strings.Contains(ansi.Strip(m.View()), "Copied 2 lines") {
+		t.Error("logs notice lost")
+	}
+}
+
+func TestConfigNewPressRemovesOldNotice(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 4, 4, 6)
+	c.m, _ = send(c.m, click(c.x0, c.y0))
+	if out := ansi.Strip(c.m.View()); strings.Contains(out, "Copied") {
+		t.Error("the notice must go away on the next press")
+	}
+}
+
+func TestConfigOtherPaneMouseEventsKeepSelection(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	c.m, _ = send(c.m, tea.MouseMsg{X: 2, Y: 3, Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress},
+		motion(2, 3), release(2, 3))
+	if hl := highlighted(c.m); len(hl) != 1 {
+		t.Errorf("mouse events on another pane changed the selection: %q", hl)
+	}
+	if len(*c.copied) != 1 {
+		t.Errorf("copies = %q", *c.copied)
 	}
 }
