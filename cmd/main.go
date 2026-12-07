@@ -2477,20 +2477,11 @@ func (m *model) setVolumes(vols []volume.Volume) {
 		m.marked = kept
 	}
 	m.refreshVolumeRows()
-	if len(vols) == 0 {
-		m.volumeTable.SetCursor(0)
-		return
+	names := make([]string, len(vols))
+	for i, v := range vols {
+		names[i] = v.Name
 	}
-	cursor := min(max(idx, 0), len(vols)-1)
-	if hadPrev {
-		for i, v := range vols {
-			if v.Name == prev.Name {
-				cursor = i
-				break
-			}
-		}
-	}
-	m.volumeTable.SetCursor(cursor)
+	m.volumeTable.SetCursor(keepCursor(names, prev.Name, hadPrev, idx))
 }
 
 // toggleMark marks or unmarks the volume under the cursor.
@@ -2670,20 +2661,28 @@ func (m *model) setNetworks(nets []network.Network) {
 	idx := m.networkTable.Cursor()
 	m.networks, m.netLoaded = nets, true
 	m.refreshNetworkRows()
-	if len(nets) == 0 {
-		m.networkTable.SetCursor(0)
-		return
+	names := make([]string, len(nets))
+	for i, n := range nets {
+		names[i] = n.Name
 	}
-	cursor := min(max(idx, 0), len(nets)-1)
+	m.networkTable.SetCursor(keepCursor(names, prev.Name, hadPrev, idx))
+}
+
+// keepCursor returns the table cursor after a list refresh: the row of the
+// previously selected name while it still exists, otherwise the old index
+// clamped to the new list (0 for an empty list). Volumes and networks share it.
+func keepCursor(names []string, prev string, hadPrev bool, idx int) int {
+	if len(names) == 0 {
+		return 0
+	}
 	if hadPrev {
-		for i, n := range nets {
-			if n.Name == prev.Name {
-				cursor = i
-				break
+		for i, n := range names {
+			if n == prev {
+				return i
 			}
 		}
 	}
-	m.networkTable.SetCursor(cursor)
+	return min(max(idx, 0), len(names)-1)
 }
 
 // networkNotice shows a message about networks in the details panel.

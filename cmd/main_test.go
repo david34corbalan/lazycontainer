@@ -7205,3 +7205,28 @@ func TestMenuListsPanelNavigationAndNoArrowTabs(t *testing.T) {
 		}
 	}
 }
+
+func TestKeepCursor(t *testing.T) {
+	names := []string{"a", "b", "c"}
+	cases := []struct {
+		name    string
+		names   []string
+		prev    string
+		hadPrev bool
+		idx     int
+		want    int
+	}{
+		{"follows the selected name", names, "c", true, 0, 2},
+		{"name gone: keeps the index", names, "zzz", true, 1, 1},
+		{"name gone and index past the end: clamps", names, "zzz", true, 9, 2},
+		{"no previous selection: keeps the index", names, "", false, 1, 1},
+		{"negative index clamps to the first row", names, "", false, -4, 0},
+		{"empty list is row 0", nil, "a", true, 5, 0},
+		{"a name beats the index", names, "a", true, 2, 0},
+	}
+	for _, c := range cases {
+		if got := keepCursor(c.names, c.prev, c.hadPrev, c.idx); got != c.want {
+			t.Errorf("%s: keepCursor = %d, want %d", c.name, got, c.want)
+		}
+	}
+}
