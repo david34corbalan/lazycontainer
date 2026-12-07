@@ -1392,14 +1392,12 @@ func (m *model) onNetworksList(msg networksListMsg) {
 	m.setNetworks(msg.networks)
 }
 
-// updateMouse handles clicks, drags and the wheel. Confirm modals ignore the
-// mouse and the keybindings menu owns it while open.
+// updateMouse handles clicks, drags and the wheel. The open modal (see
+// activeModal) owns the mouse: confirm modals ignore it, the keybindings menu
+// uses it.
 func (m model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if m.confirm != nil || m.volConfirm != nil {
-		return m, nil
-	}
-	if m.menu != nil {
-		return m.menuMouse(msg)
+	if md := m.activeModal(); md != nil {
+		return md.mouse(m, msg)
 	}
 	if m.logDrag && (msg.Action == tea.MouseActionMotion || msg.Action == tea.MouseActionRelease) {
 		cmd := m.logsMouse(msg)
@@ -1447,15 +1445,11 @@ func (m *model) wheelPane(p pane, msg tea.MouseMsg) (cmd tea.Cmd) {
 	return cmd
 }
 
-// updateKey handles a key: the confirm modals first, then the keybindings
-// menu, then the global keys. A key no global handler takes goes to the
-// focused widget.
+// updateKey handles a key: the open modal (see activeModal) first, then the
+// global keys. A key no global handler takes goes to the focused widget.
 func (m model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.confirm != nil || m.volConfirm != nil {
-		return m.confirmKey(msg)
-	}
-	if m.menu != nil {
-		return m.menuKey(msg)
+	if md := m.activeModal(); md != nil {
+		return md.key(m, msg)
 	}
 	next, cmd, done := m.globalKey(msg)
 	if done {
@@ -1483,6 +1477,64 @@ func (m model) confirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	return m, nil
 }
+
+// modal is one of the overlays that own the screen while open. activeModal
+// returns the one that is open (nil when none) so that keys, mouse and
+// rendering share a single priority chain. The state of each modal stays in
+// its own model field (confirm, volConfirm, menu; nil means closed); the
+// implementations only dispatch to the functions that already handle it.
+// To add a modal: add its state field, implement this interface and add it to
+// activeModal in priority order.
+type modal interface {
+	key(m model, msg tea.KeyMsg) (tea.Model, tea.Cmd)
+	mouse(m model, msg tea.MouseMsg) (tea.Model, tea.Cmd)
+	view(m model) string
+}
+
+// activeModal returns the open modal by priority: the image confirm, the
+// volume confirm, then the keybindings menu. It is nil when none is open.
+func (m model) activeModal() modal {
+	switch {
+	case m.confirm != nil:
+		return confirmModalUI{}
+	case m.volConfirm != nil:
+		return volConfirmModalUI{}
+	case m.menu != nil:
+		return menuModalUI{}
+	}
+	return nil
+}
+
+// confirmModalUI is the image deletion confirm. confirmKey answers both
+// confirm kinds; the mouse is ignored.
+type confirmModalUI struct{}
+
+func (confirmModalUI) key(m model, msg tea.KeyMsg) (tea.Model, tea.Cmd) { return m.confirmKey(msg) }
+func (confirmModalUI) mouse(m model, _ tea.MouseMsg) (tea.Model, tea.Cmd) {
+	return m, nil
+}
+func (confirmModalUI) view(m model) string { return confirmModal(m.width, m.height, *m.confirm) }
+
+// volConfirmModalUI is the volume deletion confirm (same keys and mouse rules
+// as the image confirm).
+type volConfirmModalUI struct{}
+
+func (volConfirmModalUI) key(m model, msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	return m.confirmKey(msg)
+}
+func (volConfirmModalUI) mouse(m model, _ tea.MouseMsg) (tea.Model, tea.Cmd) {
+	return m, nil
+}
+func (volConfirmModalUI) view(m model) string {
+	return volumeConfirmModal(m.width, m.height, *m.volConfirm)
+}
+
+// menuModalUI is the keybindings menu.
+type menuModalUI struct{}
+
+func (menuModalUI) key(m model, msg tea.KeyMsg) (tea.Model, tea.Cmd)     { return m.menuKey(msg) }
+func (menuModalUI) mouse(m model, msg tea.MouseMsg) (tea.Model, tea.Cmd) { return m.menuMouse(msg) }
+func (menuModalUI) view(m model) string                                  { return m.menuView() }
 
 // globalKey handles the keys that act before any widget sees them. done is
 // false when the key was not consumed and must reach the focused widget; the
@@ -1807,14 +1859,8 @@ func (m model) View() string {
 	if m.width == 0 || m.height == 0 {
 		return ""
 	}
-	if m.confirm != nil {
-		return confirmModal(m.width, m.height, *m.confirm)
-	}
-	if m.volConfirm != nil {
-		return volumeConfirmModal(m.width, m.height, *m.volConfirm)
-	}
-	if m.menu != nil {
-		return m.menuView()
+	if md := m.activeModal(); md != nil {
+		return md.view(m)
 	}
 
 	_, rightWidth, topHeight, bottomHeight := m.layout()
