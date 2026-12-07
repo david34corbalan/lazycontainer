@@ -2,6 +2,7 @@ package container
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,16 @@ type Container struct {
 	// StartedAt changes every time the container starts, so a restart can be
 	// detected by comparing it between two list refreshes.
 	StartedAt string
+
+	// Volumes are the names of the named volumes the container mounts (in any
+	// state), without duplicates, in mount order. Bind and tmpfs mounts are
+	// not listed.
+	Volumes []string
+
+	// Networks are the names of the networks the container references, in any
+	// state: configuration.networks first, then the ones only seen in
+	// status.networks, without duplicates.
+	Networks []string
 }
 
 // Compose labels set by docker compose / container-compose.
@@ -76,10 +87,33 @@ type containerInspectRaw struct {
 	Networks NetworksField `json:"networks"`
 }
 
+// networkRefs reads a list of network references, which come as an array of
+// names or as an array of objects with a "network" key. Anything else is
+// ignored: an odd shape must not make the whole container list fail.
+type networkRefs []string
+
+func (r *networkRefs) UnmarshalJSON(data []byte) error {
+	var names []string
+	if err := json.Unmarshal(data, &names); err == nil {
+		*r = names
+		return nil
+	}
+	var objs []struct {
+		Network string `json:"network"`
+	}
+	if err := json.Unmarshal(data, &objs); err == nil {
+		for _, o := range objs {
+			*r = append(*r, o.Network)
+		}
+	}
+	return nil
+}
+
 type listEntryRaw struct {
 	Status struct {
-		State       string `json:"state"`
-		StartedDate string `json:"startedDate"`
+		State       string      `json:"state"`
+		StartedDate string      `json:"startedDate"`
+		Networks    networkRefs `json:"networks"`
 	} `json:"status"`
 	Configuration struct {
 		ID     string            `json:"id"`
@@ -87,7 +121,48 @@ type listEntryRaw struct {
 		Image  struct {
 			Reference string `json:"reference"`
 		} `json:"image"`
+		Networks networkRefs `json:"networks"`
+		Mounts   []struct {
+			Type struct {
+				Volume *struct {
+					Name string `json:"name"`
+				} `json:"volume"`
+			} `json:"type"`
+		} `json:"mounts"`
 	} `json:"configuration"`
+}
+
+// volumeNames returns the named volumes of the mounts: bind (virtiofs) and
+// tmpfs mounts have no "volume" entry. Order is kept, duplicates dropped.
+func volumeNames(e listEntryRaw) []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, mt := range e.Configuration.Mounts {
+		v := mt.Type.Volume
+		if v == nil || v.Name == "" || seen[v.Name] {
+			continue
+		}
+		seen[v.Name] = true
+		names = append(names, v.Name)
+	}
+	return names
+}
+
+// networkNames returns the networks the container references: the configured
+// ones first, then the ones only seen in the live status, without duplicates.
+func networkNames(e listEntryRaw) []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, list := range []networkRefs{e.Configuration.Networks, e.Status.Networks} {
+		for _, n := range list {
+			if n == "" || seen[n] {
+				continue
+			}
+			seen[n] = true
+			names = append(names, n)
+		}
+	}
+	return names
 }
 
 // ParseList parses the output of `container list --all --format json`.
@@ -107,6 +182,8 @@ func ParseList(data []byte) ([]Container, error) {
 			Image:     e.Configuration.Image.Reference,
 			Project:   e.Configuration.Labels[labelComposeProject],
 			Service:   e.Configuration.Labels[labelComposeService],
+			Volumes:   volumeNames(e),
+			Networks:  networkNames(e),
 		}
 		// a service name without a project is not a compose group
 		if c.Project != "" && c.Service != "" {
@@ -318,4 +395,39 @@ func GetStats(id string) (Stats, error) {
 		return Stats{}, err
 	}
 	return ParseStats(output)
+}
+
+// FormatJSON normalizes the JSON printed by `container inspect`: it is
+// compacted and indented again with two spaces, so empty arrays and objects
+// print as [] and {} instead of spanning blank lines. Key order and values are
+// kept as they are. Invalid JSON gives an error and no text.
+func FormatJSON(raw []byte) (string, error) {
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err != nil {
+		return "", fmt.Errorf("invalid JSON: %w", err)
+	}
+	var out bytes.Buffer
+	if err := json.Indent(&out, compact.Bytes(), "", "  "); err != nil {
+		return "", fmt.Errorf("invalid JSON: %w", err)
+	}
+	return out.String(), nil
+}
+
+// GetConfig returns the whole configuration of a container: the output of
+// `container inspect <id>` formatted by FormatJSON. It includes everything the
+// CLI reports, environment variables with their values too. When the output
+// is not valid JSON the CLI text is returned as it is, with an error.
+func GetConfig(id string) (string, error) {
+	if id == "" || strings.HasPrefix(id, "-") {
+		return "", fmt.Errorf("invalid container id %q", id)
+	}
+	raw, err := inspect(id)
+	if err != nil {
+		return "", err
+	}
+	text, err := FormatJSON([]byte(raw))
+	if err != nil {
+		return raw, err
+	}
+	return text, nil
 }
