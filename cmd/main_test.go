@@ -8,6 +8,7 @@ import (
 	container "lazycontainer/pkg/container"
 	image "lazycontainer/pkg/image"
 	network "lazycontainer/pkg/network"
+	termui "lazycontainer/pkg/termui"
 	volume "lazycontainer/pkg/volume"
 	"reflect"
 	"sort"
@@ -7530,5 +7531,602 @@ func TestStatsViewKeepsTerminalSize(t *testing.T) {
 		n, _ = m.Update(statsMsg{gen: m.statsGen, id: "a", err: container.ErrNotRunning})
 		m = n.(model)
 		check("notice")
+	}
+}
+
+// --- Config tab: mouse selection and copy -------------------------------
+
+// cfgSel is a Config tab model (valkey selected) whose clipboard records what
+// it receives. lines are the raw formatted JSON lines on screen.
+type cfgSel struct {
+	m      model
+	copied *[]string
+	lines  []string
+	x0, y0 int
+}
+
+func newCfgSel(t *testing.T, w, h int) cfgSel {
+	t.Helper()
+	m := configModel(t, &fakeDetails{}, w, h)
+	copied := &[]string{}
+	m.copy = func(s string) error { *copied = append(*copied, s); return nil }
+	x0, y0 := m.logOrigin()
+	return cfgSel{m: m, copied: copied, lines: strings.Split(fakeConfigText("valkey.deploy", 40), "\n"), x0: x0, y0: y0}
+}
+
+// cell is the screen cell of column col of raw line line, for the current width and scroll.
+func (c cfgSel) cell(line, col int) (int, int) {
+	w := c.m.cfgViewport.Width
+	row := 0
+	for _, l := range c.lines[:line] {
+		row += max(1, (len(l)+w-1)/w)
+	}
+	row += col / w
+	return c.x0 + col%w, c.y0 + row - c.m.cfgViewport.YOffset
+}
+
+// want is the text expected from a selection from (l1,c1) to (l2,c2), both
+// ends included, as columns of the raw (unwrapped) lines.
+func (c cfgSel) want(l1, c1, l2, c2 int) string {
+	var out []string
+	for l := l1; l <= l2; l++ {
+		s := c.lines[l]
+		if l == l2 {
+			s = s[:min(len(s), c2+1)]
+		}
+		if l == l1 {
+			s = s[min(len(s), c1):]
+		}
+		out = append(out, strings.TrimRight(s, " "))
+	}
+	return strings.Join(out, "\n")
+}
+
+// drag presses at (l1,c1), moves to (l2,c2) and releases there.
+func (c *cfgSel) drag(l1, c1, l2, c2 int) {
+	x1, y1 := c.cell(l1, c1)
+	x2, y2 := c.cell(l2, c2)
+	var cmds []tea.Cmd
+	c.m, cmds = send(c.m, click(x1, y1), motion(x2, y2), release(x2, y2))
+	c.m = finish(c.m, cmds)
+}
+
+// press and move start a drag that is still in flight.
+func (c *cfgSel) pressMove(l1, c1, l2, c2 int) {
+	x1, y1 := c.cell(l1, c1)
+	x2, y2 := c.cell(l2, c2)
+	c.m, _ = send(c.m, click(x1, y1), motion(x2, y2))
+}
+
+// highlighted returns, per screen row, the text drawn in reverse video.
+func highlighted(m model) map[int]string {
+	out := map[int]string{}
+	for y, line := range strings.Split(m.View(), "\n") {
+		if i := strings.Index(line, sgrReverse); i >= 0 {
+			rest := line[i+len(sgrReverse):]
+			if j := strings.Index(rest, sgrNoReverse); j >= 0 {
+				out[y] = rest[:j]
+			}
+		}
+	}
+	return out
+}
+
+func (c cfgSel) onlyCopied(t *testing.T, want string) {
+	t.Helper()
+	if len(*c.copied) != 1 || (*c.copied)[0] != want {
+		t.Fatalf("copied %q, want one copy of %q", *c.copied, want)
+	}
+}
+
+func TestConfigDragCopiesSingleRow(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 8) // `id":`
+	c.onlyCopied(t, c.want(2, 5, 2, 8))
+	if got := (*c.copied)[0]; got != `id":` {
+		t.Errorf("copied %q", got)
+	}
+}
+
+func TestConfigDragCopiesSeveralLines(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 4, 5, 9)
+	c.onlyCopied(t, c.want(2, 4, 5, 9))
+	if n := strings.Count((*c.copied)[0], "\n"); n != 3 {
+		t.Errorf("newlines = %d, want 3", n)
+	}
+}
+
+func TestConfigDragJoinsWrappedRowsWithoutNewline(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	env := c.lines[3]
+	if len(env) < 400 {
+		t.Fatalf("env line too short: %d", len(env))
+	}
+	c.drag(3, 10, 3, 300) // spans five wrapped rows of one JSON line
+	c.onlyCopied(t, env[10:301])
+	if strings.Contains((*c.copied)[0], "\n") {
+		t.Error("a soft wrap must not become a newline")
+	}
+}
+
+func TestConfigDragFromWrappedRowIntoNextLine(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(3, 380, 4, 6)
+	c.onlyCopied(t, c.want(3, 380, 4, 6))
+	if strings.Count((*c.copied)[0], "\n") != 1 {
+		t.Errorf("want exactly one real line break: %q", (*c.copied)[0])
+	}
+}
+
+func TestConfigDragBackwardsCopiesSameText(t *testing.T) {
+	fwd := newCfgSel(t, 120, 40)
+	fwd.drag(2, 5, 4, 7)
+	bwd := newCfgSel(t, 120, 40)
+	bwd.drag(4, 7, 2, 5)
+	if len(*fwd.copied) != 1 || len(*bwd.copied) != 1 || (*fwd.copied)[0] != (*bwd.copied)[0] || (*bwd.copied)[0] != bwd.want(2, 5, 4, 7) {
+		t.Errorf("forward %q backward %q", *fwd.copied, *bwd.copied)
+	}
+}
+
+func TestConfigDragKeepsIndentation(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 0, 2, 12)
+	c.onlyCopied(t, "    \"id\": \"va")
+	c2 := newCfgSel(t, 120, 40)
+	c2.drag(2, 0, 3, 3) // starts on indentation, ends on indentation of the next line
+	c2.onlyCopied(t, c2.want(2, 0, 3, 3))
+	if !strings.HasPrefix((*c2.copied)[0], "    ") {
+		t.Errorf("indentation lost: %q", (*c2.copied)[0])
+	}
+}
+
+func TestConfigDragTrimsTrailingSpacesAndStaysPlain(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(0, 0, 3, 5)
+	if len(*c.copied) != 1 {
+		t.Fatalf("copies = %q, want one", *c.copied)
+	}
+	got := (*c.copied)[0]
+	if got != ansi.Strip(got) || strings.Contains(got, "\x1b") {
+		t.Errorf("copied text carries ANSI codes: %q", got)
+	}
+	for _, l := range strings.Split(got, "\n") {
+		if l != strings.TrimRight(l, " ") {
+			t.Errorf("trailing spaces in %q", l)
+		}
+	}
+	if got != c.want(0, 0, 3, 5) {
+		t.Errorf("copied %q", got)
+	}
+}
+
+func TestConfigSelectionIsHighlightedWithUnchangedText(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.m.focusPane(paneInfo) // the focus border differs; compare with the same focus
+	before := ansi.Strip(c.m.View())
+	c.pressMove(2, 5, 2, 12) // in flight: nothing copied yet
+	if len(*c.copied) != 0 {
+		t.Fatalf("copied before release: %q", *c.copied)
+	}
+	hl := highlighted(c.m)
+	_, y := c.cell(2, 5)
+	if len(hl) != 1 || hl[y] != `id": "va` {
+		t.Errorf("highlight = %q, want row %d to show %q", hl, y, `id": "va`)
+	}
+	if got := ansi.Strip(c.m.View()); got != before {
+		t.Errorf("highlight changed the visible text")
+	}
+	// finished drag: still highlighted
+	x2, y2 := c.cell(2, 12)
+	c.m, _ = send(c.m, release(x2, y2))
+	if hl := highlighted(c.m); hl[y] != `id": "va` {
+		t.Errorf("highlight after release = %q", hl)
+	}
+}
+
+func TestConfigHighlightCoversWrappedRowsAndLines(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.pressMove(3, 70, 4, 6) // last cells of row 1 of env, the rest of env, start of "flags"
+	hl := highlighted(c.m)
+	var rows []int
+	for y := range hl {
+		rows = append(rows, y)
+	}
+	sort.Ints(rows)
+	if len(rows) < 6 {
+		t.Fatalf("expected the wrapped rows and the next line highlighted, got %v", hl)
+	}
+	var joined strings.Builder
+	for i, y := range rows {
+		if i > 0 && ansi.Strip(hl[y]) != hl[y] {
+			t.Errorf("highlight carries colors: %q", hl[y])
+		}
+		joined.WriteString(strings.TrimRight(hl[y], " "))
+		if y == rows[len(rows)-2] {
+			joined.WriteString("\n")
+		}
+	}
+	if got, want := joined.String(), c.want(3, 70, 4, 6); got != want {
+		t.Errorf("highlighted %q\nwant %q", got, want)
+	}
+}
+
+func TestConfigViewKeepsSizeWithSelection(t *testing.T) {
+	withANSI256(t)
+	for _, sz := range [][2]int{{40, 10}, {80, 24}, {120, 40}, {200, 60}} {
+		c := newCfgSel(t, sz[0], sz[1])
+		x2, y2 := c.x0+1, c.y0+1
+		c.m, _ = send(c.m, click(c.x0, c.y0), motion(x2, y2))
+		out := c.m.View()
+		if sz[0] >= 80 && !strings.Contains(out, sgrReverse) { // at 40x10 the panel is too narrow to show text
+			t.Errorf("%dx%d: no highlight", sz[0], sz[1])
+		}
+		lines := strings.Split(out, "\n")
+		if len(lines) != sz[1] {
+			t.Errorf("%dx%d: %d lines", sz[0], sz[1], len(lines))
+		}
+		for i, l := range lines {
+			if lipgloss.Width(l) != sz[0] {
+				t.Errorf("%dx%d: line %d is %d wide", sz[0], sz[1], i, lipgloss.Width(l))
+				break
+			}
+		}
+	}
+}
+
+func TestConfigClickWithoutDragClearsAndCopiesNothing(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.pressMove(2, 5, 2, 12)
+	x, y := c.cell(3, 8)
+	var cmds []tea.Cmd
+	c.m, cmds = send(c.m, click(x, y), release(x, y))
+	c.m = finish(c.m, cmds)
+	if len(*c.copied) != 0 {
+		t.Errorf("copied %q", *c.copied)
+	}
+	if len(highlighted(c.m)) != 0 || c.m.logSel {
+		t.Error("selection must be cleared")
+	}
+	if c.m.focus != paneInfo {
+		t.Errorf("click must focus the details panel, focus = %d", c.m.focus)
+	}
+}
+
+func TestConfigWheelKeepsSelectionOnItsText(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(10, 4, 11, 9)
+	want := c.want(10, 4, 11, 9)
+	c.m, _ = send(c.m, tea.MouseMsg{X: c.x0 + 2, Y: c.y0 + 2, Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress})
+	if c.m.cfgViewport.YOffset == 0 {
+		t.Fatal("the wheel did not scroll")
+	}
+	_, y10 := c.cell(10, 4)
+	_, y11 := c.cell(11, 9)
+	hl := highlighted(c.m)
+	if len(hl) != 2 || hl[y11] == "" {
+		t.Fatalf("highlight %q should follow the text to rows %d..%d", hl, y10, y11)
+	}
+	if got := strings.TrimRight(hl[y10], " ") + "\n" + strings.TrimRight(hl[y11], " "); got != want {
+		t.Errorf("highlighted %q, want %q", got, want)
+	}
+}
+
+func TestConfigKeyScrollKeepsSelection(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(10, 4, 10, 9)
+	c.m, _ = send(c.m, tea.KeyMsg{Type: tea.KeyPgDown})
+	if c.m.cfgViewport.YOffset == 0 {
+		t.Fatal("pgdown did not scroll")
+	}
+	if !c.m.logSel {
+		t.Error("selection lost on key scroll")
+	}
+	c.m, _ = send(c.m, tea.KeyMsg{Type: tea.KeyHome})
+	c.m, _ = send(c.m, tea.KeyMsg{Type: tea.KeyDown})
+	if hl := highlighted(c.m); len(hl) != 1 {
+		t.Errorf("highlight after scrolling back = %q", hl)
+	}
+}
+
+func TestConfigReloadWithSameContentKeepsSelection(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	c.m.applyConfig("valkey.deploy", strings.Join(c.lines, "\n"), nil)
+	if hl := highlighted(c.m); len(hl) != 1 {
+		t.Errorf("identical reload lost the selection: %q", hl)
+	}
+}
+
+// requireSelected fails unless exactly one row is highlighted (a live selection).
+func requireSelected(t *testing.T, m model) {
+	t.Helper()
+	if hl := highlighted(m); len(hl) == 0 || !m.logSel {
+		t.Fatalf("precondition: no live selection (highlight %q, sel=%v)", hl, m.logSel)
+	}
+}
+
+func assertNoSelection(t *testing.T, why string, m model) {
+	t.Helper()
+	if hl := highlighted(m); len(hl) != 0 {
+		t.Errorf("%s: still highlighted %q", why, hl)
+	}
+	if m.logSel || m.logDrag {
+		t.Errorf("%s: selection state left (sel=%v drag=%v)", why, m.logSel, m.logDrag)
+	}
+}
+
+func TestConfigSelectionClearedOnResize(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.pressMove(2, 5, 3, 20)
+	requireSelected(t, c.m)
+	c.m, _ = send(c.m, tea.WindowSizeMsg{Width: 90, Height: 30})
+	assertNoSelection(t, "resize", c.m)
+	x, y := c.x0, c.y0
+	var cmds []tea.Cmd
+	c.m, cmds = send(c.m, release(x+5, y+3))
+	finish(c.m, cmds)
+	if len(*c.copied) != 0 {
+		t.Errorf("a cleared drag copied %q", *c.copied)
+	}
+}
+
+func TestConfigSelectionClearedOnContainerChange(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	requireSelected(t, c.m)
+	c.m = selectNamed(c.m, "buildkit")
+	c.m, _ = send(c.m, struct{}{})
+	assertNoSelection(t, "container change", c.m)
+	// the other container's content arrives and the old container comes back
+	c.m = selectNamed(c.m, "valkey")
+	c.m, _ = send(c.m, struct{}{})
+	assertNoSelection(t, "back to the first container", c.m)
+}
+
+func TestConfigSelectionClearedOnContentChange(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	requireSelected(t, c.m)
+	changed := append([]string(nil), c.lines...)
+	changed[2] = `    "id": "other",`
+	c.m.applyConfig("valkey.deploy", strings.Join(changed, "\n"), nil)
+	assertNoSelection(t, "content change", c.m)
+}
+
+func TestConfigSelectionClearedOnTabChangeAndBack(t *testing.T) {
+	withANSI256(t)
+	for _, tab := range []string{"[", "]"} {
+		c := newCfgSel(t, 120, 40)
+		c.drag(2, 5, 2, 12)
+		requireSelected(t, c.m)
+		c.m.focusPane(paneInfo)
+		c.m, _ = send(c.m, key(tab))
+		if c.m.containerTab == containerConfigTab {
+			t.Fatalf("%s did not leave the Config tab", tab)
+		}
+		assertNoSelection(t, "other tab", c.m)
+		if strings.Contains(c.m.View(), sgrReverse) {
+			t.Errorf("%s: reverse video on another tab", tab)
+		}
+		c.m, _ = send(c.m, key(map[string]string{"[": "]", "]": "["}[tab]))
+		if c.m.containerTab != containerConfigTab {
+			t.Fatalf("not back on Config: %s", c.m.containerTab)
+		}
+		assertNoSelection(t, "back on Config", c.m)
+	}
+}
+
+func TestConfigSelectionClearedWhenDetailsStopShowingContainer(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	requireSelected(t, c.m)
+	c.m.source = paneImages
+	c.m, _ = send(c.m, struct{}{})
+	assertNoSelection(t, "details of an image", c.m)
+	c.m.source = paneContainers
+	c.m, _ = send(c.m, struct{}{})
+	assertNoSelection(t, "details of the container again", c.m)
+}
+
+func TestConfigSelectionClearedWhenMenuOpens(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	requireSelected(t, c.m)
+	c.m, _ = send(c.m, key("?"))
+	if c.m.menu == nil {
+		t.Fatal("menu did not open")
+	}
+	assertNoSelection(t, "menu open", c.m)
+	c.m, _ = send(c.m, key("q"))
+	assertNoSelection(t, "menu closed", c.m)
+}
+
+func TestConfigEscClearsSelectionFirstAndKeepsFocus(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	requireSelected(t, c.m)
+	if c.m.focus != paneInfo {
+		t.Fatalf("focus = %d", c.m.focus)
+	}
+	c.m, _ = send(c.m, tea.KeyMsg{Type: tea.KeyEsc})
+	assertNoSelection(t, "first esc", c.m)
+	if c.m.focus != paneInfo {
+		t.Errorf("the first esc must keep the focus, got %d", c.m.focus)
+	}
+	c.m, _ = send(c.m, tea.KeyMsg{Type: tea.KeyEsc})
+	if c.m.focus != paneContainers {
+		t.Errorf("the second esc must go back to the list, got %d", c.m.focus)
+	}
+}
+
+func TestConfigDragAboveScrollsOneRowPerMotionAndClamps(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.m.cfgViewport.SetYOffset(10)
+	x, y := c.x0+9, c.y0+3
+	c.m, _ = send(c.m, click(x, y))
+	for i := 1; i <= 3; i++ {
+		c.m, _ = send(c.m, motion(c.x0+20, c.y0-i))
+		if got := c.m.cfgViewport.YOffset; got != 10-i {
+			t.Fatalf("motion %d above: offset %d, want %d", i, got, 10-i)
+		}
+	}
+	hl := highlighted(c.m)
+	if _, ok := hl[c.y0]; !ok || len(hl) != 7 { // from the first visible row (offset 7) to the anchor row (13)
+		t.Errorf("selection must reach the first visible row (y=%d): %q", c.y0, hl)
+	}
+}
+
+func TestConfigDragBelowScrollsAndClampsToLastColumn(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	h := c.m.cfgViewport.Height
+	c.m, _ = send(c.m, click(c.x0+3, c.y0+2))
+	for i := 0; i < 3; i++ {
+		c.m, _ = send(c.m, motion(c.x0+1, c.y0+h+i))
+		if got := c.m.cfgViewport.YOffset; got != i+1 {
+			t.Fatalf("motion %d below: offset %d, want %d", i, got, i+1)
+		}
+	}
+	hl := highlighted(c.m)
+	last, ok := hl[c.y0+h-1]
+	if !ok {
+		t.Fatalf("last visible row not highlighted: %q", hl)
+	}
+	screen := strings.Split(ansi.Strip(c.m.View()), "\n")[c.y0+h-1]
+	if !strings.Contains(screen, last) {
+		t.Errorf("last row %q vs %q", last, screen)
+	}
+	var cmds []tea.Cmd
+	c.m, cmds = send(c.m, release(c.x0+1, c.y0+h+5))
+	c.m = finish(c.m, cmds)
+	if len(*c.copied) != 1 || !strings.HasSuffix((*c.copied)[0], strings.TrimRight(last, " ")) {
+		t.Errorf("copied text must end with the full last visible row: %q", *c.copied)
+	}
+}
+
+func TestConfigDragPastRightEdgeClampsToLastColumn(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	x1, y1 := c.cell(2, 4)
+	var cmds []tea.Cmd
+	c.m, cmds = send(c.m, click(x1, y1), motion(c.x0+c.m.cfgViewport.Width+7, y1), release(c.x0+c.m.cfgViewport.Width+7, y1))
+	c.m = finish(c.m, cmds)
+	c.onlyCopied(t, c.want(2, 4, 2, 500))
+}
+
+func TestConfigScrollbarColumnIsNotSelectable(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	w := c.m.cfgViewport.Width
+	var cmds []tea.Cmd
+	c.m, cmds = send(c.m, click(c.x0+w, c.y0+2), motion(c.x0+w+1, c.y0+3), release(c.x0+w+1, c.y0+3))
+	c.m = finish(c.m, cmds)
+	if len(*c.copied) != 0 || c.m.logSel || c.m.logDrag {
+		t.Errorf("a drag that starts on the scrollbar selected %q", *c.copied)
+	}
+}
+
+func TestConfigDragOnInfoAndStatsTabsDoesNothing(t *testing.T) {
+	withANSI256(t)
+	for _, tab := range []string{containerInfoTab, containerStatsTab} {
+		c := newCfgSel(t, 120, 40)
+		c.m.containerTab = tab
+		var cmds []tea.Cmd
+		c.m, cmds = send(c.m, click(c.x0+1, c.y0), motion(c.x0+8, c.y0+1), release(c.x0+8, c.y0+1))
+		c.m = finish(c.m, cmds)
+		if len(*c.copied) != 0 || c.m.logSel || strings.Contains(c.m.View(), sgrReverse) {
+			t.Errorf("%s: drag selected or copied: %q", tab, *c.copied)
+		}
+	}
+}
+
+func TestConfigOriginMatchesScreen(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	lines := strings.Split(c.m.View(), "\n")
+	row := []rune(ansi.Strip(lines[c.y0+2]))
+	if rest := string(row[c.x0:]); !strings.HasPrefix(rest, `    "id": "valkey.deploy"`) {
+		t.Errorf("row %d does not start with the config text at column %d: %q", c.y0+2, c.x0, string(row))
+	}
+	if first := []rune(ansi.Strip(lines[c.y0]))[c.x0]; first != '[' {
+		t.Errorf("first cell = %q, want '['", first)
+	}
+	w := c.m.cfgViewport.Width
+	bar := strings.Split(ansi.Strip(termui.Scrollbar(c.m.cfgViewport.Height, len(c.m.cfgRows), 0)), "\n")
+	if got, want := string(row[c.x0+w]), bar[2]; got != want {
+		t.Errorf("column %d is %q, want the scrollbar glyph %q", c.x0+w, got, want)
+	}
+}
+
+func TestConfigCopyErrorAndMissingClipboardShowNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fn   func(string) error
+		want string
+	}{
+		{"error", func(string) error { return errors.New("boom") }, "Copy failed: boom"},
+		{"nil clipboard", nil, "Copy failed: no clipboard available"},
+	} {
+		c := newCfgSel(t, 120, 40)
+		c.m.copy = tc.fn
+		c.drag(2, 4, 2, 20)
+		if out := ansi.Strip(c.m.View()); !strings.Contains(out, tc.want) {
+			t.Errorf("%s: notice %q missing:\n%s", tc.name, tc.want, out)
+		}
+	}
+}
+
+func TestConfigNoticeShowsInTabBarAndLogsKeepTheirs(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 4, 4, 6)
+	if out := ansi.Strip(c.m.View()); !strings.Contains(out, "Copied 3 lines") {
+		t.Errorf("Config notice missing:\n%s", out)
+	}
+	c.drag(2, 4, 2, 8)
+	if out := ansi.Strip(c.m.View()); !strings.Contains(out, "Copied 1 line") || strings.Contains(out, "Copied 1 lines") {
+		t.Errorf("single line notice wrong:\n%s", out)
+	}
+	// a logs copy still shows on the Logs tab
+	var copied []string
+	m := copyModel(&copied)
+	m.appendLogs([]string{"one", "two"})
+	x0, y0 := m.logOrigin()
+	m, cmds := send(m, click(x0, y0), release(x0+2, y0+1))
+	m = finish(m, cmds)
+	if !strings.Contains(ansi.Strip(m.View()), "Copied 2 lines") {
+		t.Error("logs notice lost")
+	}
+}
+
+func TestConfigNewPressRemovesOldNotice(t *testing.T) {
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 4, 4, 6)
+	c.m, _ = send(c.m, click(c.x0, c.y0))
+	if out := ansi.Strip(c.m.View()); strings.Contains(out, "Copied") {
+		t.Error("the notice must go away on the next press")
+	}
+}
+
+func TestConfigOtherPaneMouseEventsKeepSelection(t *testing.T) {
+	withANSI256(t)
+	c := newCfgSel(t, 120, 40)
+	c.drag(2, 5, 2, 12)
+	c.m, _ = send(c.m, tea.MouseMsg{X: 2, Y: 3, Button: tea.MouseButtonWheelDown, Action: tea.MouseActionPress},
+		motion(2, 3), release(2, 3))
+	if hl := highlighted(c.m); len(hl) != 1 {
+		t.Errorf("mouse events on another pane changed the selection: %q", hl)
+	}
+	if len(*c.copied) != 1 {
+		t.Errorf("copies = %q", *c.copied)
 	}
 }

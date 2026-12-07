@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -122,6 +123,7 @@ type model struct {
 	cfgErr      string   // error of the last config load, "" when it worked
 	cfgLines    []string // formatted JSON, one raw line each
 	cfgRows     []string // wrapped and colored rows the viewport scrolls over
+	cfgText     []logRow // the same rows with their plain text and (line, sub): the selectable surface
 	cfgStarts   []int    // first row of each raw line (one extra entry ends the list)
 	cfgWrapW    int      // width cfgRows were wrapped for
 
@@ -198,6 +200,12 @@ type logsPanel struct {
 	logAnchor logPos
 	logHead   logPos
 	logNotice string
+
+	// selOwner names the surface the selection state belongs to ("config:<id>"
+	// for the Config tab, "logs" or "" otherwise); noticeFor is the surface
+	// that produced logNotice when it was a Config copy ("" for logs).
+	selOwner  string
+	noticeFor string
 }
 
 // logRow is one screen row of a (possibly wrapped) raw log line.
@@ -407,7 +415,7 @@ func (m *model) syncLogs() tea.Cmd {
 	m.logLines, m.logsErr = nil, ""
 	m.logWrap, m.logRows, m.logStarts = nil, nil, nil
 	m.clearSelection()
-	m.logNotice = ""
+	m.logNotice, m.noticeFor = "", ""
 	m.logsViewport.SetContent("")
 
 	follow := m.follow
@@ -525,15 +533,77 @@ func (m *model) renderLogs() {
 func (m *model) clearSelection() {
 	m.logSel, m.logDrag = false, false
 	m.logAnchor, m.logHead = logPos{}, logPos{}
+	m.selOwner = ""
+}
+
+// textSurface is a block of selectable text in the details panel: the rows the
+// viewport scrolls over, where each raw line starts (one extra entry ends the
+// list) and the viewport itself. The logs and the Config tab each have one;
+// every selection helper works on the surface of the active tab. To make
+// another tab selectable, return its surface from surface and surfaceName.
+type textSurface struct {
+	rows   []logRow
+	starts []int
+	vp     *viewport.Model
+}
+
+// surface returns the text surface of the active tab: the Config rows on the
+// Config tab, the logs otherwise.
+func (m *model) surface() textSurface {
+	if m.source == paneContainers && m.containerTab == containerConfigTab {
+		return textSurface{m.cfgText, m.cfgStarts, &m.cfgViewport}
+	}
+	return textSurface{m.logRows, m.logStarts, &m.logsViewport}
+}
+
+// surfaceName identifies what the details panel shows as selectable text:
+// "logs", "config:<container id>" or "" (nothing selectable).
+func (m model) surfaceName() string {
+	switch {
+	case m.logsActive():
+		return "logs"
+	case m.configActive():
+		if c, ok := m.selectedContainer(); ok {
+			return "config:" + c.ID
+		}
+	}
+	return ""
+}
+
+// configActive reports whether the details panel shows the Config tab of a container.
+func (m model) configActive() bool {
+	return m.source == paneContainers && m.containerTab == containerConfigTab
+}
+
+func isConfigSurface(name string) bool { return strings.HasPrefix(name, "config:") }
+
+// selectionLive reports whether the selection state still belongs to the
+// surface on screen: a Config selection needs the same container's Config tab
+// and no menu or confirm on top; a logs selection must not be read as Config positions.
+// Logs selections keep their own rules (stream reopen, trimming, resize).
+func (m model) selectionLive() bool {
+	if isConfigSurface(m.selOwner) {
+		return m.activeModal() == nil && m.surfaceName() == m.selOwner
+	}
+	return !m.configActive()
+}
+
+// syncSelection clears a selection that no longer matches the screen (see
+// selectionLive). The Update wrapper calls it after every message.
+func (m *model) syncSelection() {
+	if (m.logSel || m.logDrag) && !m.selectionLive() {
+		m.clearSelection()
+	}
 }
 
 // rowOf returns the row index of a selection position.
 func (m model) rowOf(p logPos) (int, bool) {
-	if p.line < 0 || p.line+1 >= len(m.logStarts) {
+	starts := m.surface().starts
+	if p.line < 0 || p.line+1 >= len(starts) {
 		return 0, false
 	}
-	r := m.logStarts[p.line] + p.sub
-	if r >= m.logStarts[p.line+1] {
+	r := starts[p.line] + p.sub
+	if r >= starts[p.line+1] {
 		return 0, false
 	}
 	return r, true
@@ -541,7 +611,7 @@ func (m model) rowOf(p logPos) (int, bool) {
 
 // selRange returns the selection as ordered (row, column) ends.
 func (m model) selRange() (r1, c1, r2, c2 int, ok bool) {
-	if !m.logSel {
+	if !m.logSel || !m.selectionLive() {
 		return
 	}
 	a, b := m.logAnchor, m.logHead
@@ -558,63 +628,78 @@ func (m model) logsTextVisible() bool {
 	return m.logsActive() && m.menu == nil && (len(m.logLines) > 0 || m.logsErr != "")
 }
 
-// logOrigin is the screen cell of the first logs cell: left column, panel
-// border (1) and padding (2); border (1) and tab bar (1).
+// configTextVisible reports whether the Config rows are on screen.
+func (m model) configTextVisible() bool {
+	if !m.configActive() || m.menu != nil || m.cfgErr != "" || len(m.cfgText) == 0 {
+		return false
+	}
+	_, ok := m.selectedContainer()
+	return ok
+}
+
+// textVisible reports whether the active tab shows selectable text.
+func (m model) textVisible() bool { return m.logsTextVisible() || m.configTextVisible() }
+
+// logOrigin is the screen cell of the first text cell of the logs or Config:
+// left column, panel border (1) and padding (2); border (1) and tab bar (1).
 func (m model) logOrigin() (x, y int) {
 	leftW, _, _, _ := m.layout()
 	return leftW + 3, 2
 }
 
-// logPosAt maps a screen cell of the logs text to a position.
+// logPosAt maps a screen cell of the text surface to a position.
 func (m model) logPosAt(x, y int) (logPos, bool) {
+	s := m.surface()
 	x0, y0 := m.logOrigin()
 	col, rel := x-x0, y-y0
-	row := m.logsViewport.YOffset + rel
-	if col < 0 || col >= m.logsViewport.Width || rel < 0 || rel >= m.logsViewport.Height || row >= len(m.logRows) {
+	row := s.vp.YOffset + rel
+	if col < 0 || col >= s.vp.Width || rel < 0 || rel >= s.vp.Height || row >= len(s.rows) {
 		return logPos{}, false
 	}
-	return logPos{m.logRows[row].line, m.logRows[row].sub, col}, true
+	return logPos{s.rows[row].line, s.rows[row].sub, col}, true
 }
 
 // dragPos maps a cell to a position while the button is held, clamping to the
-// logs area. Above or below it the viewport scrolls one row per mouse event
+// text area. Above or below it the viewport scrolls one row per mouse event
 // and the position is the first or last visible row.
 func (m *model) dragPos(x, y int, scroll bool) logPos {
+	s := m.surface()
 	x0, y0 := m.logOrigin()
-	h, w := m.logsViewport.Height, m.logsViewport.Width
+	h, w := s.vp.Height, s.vp.Width
 	rel, col := y-y0, min(max(x-x0, 0), w-1)
 	switch {
 	case rel < 0:
 		if scroll {
-			m.logsViewport.ScrollUp(1)
+			s.vp.ScrollUp(1)
 		}
 		rel, col = 0, 0
 	case rel >= h:
 		if scroll {
-			m.logsViewport.ScrollDown(1)
+			s.vp.ScrollDown(1)
 		}
 		rel, col = h-1, w-1
 	}
-	row := m.logsViewport.YOffset + rel
-	if row >= len(m.logRows) {
-		row, col = len(m.logRows)-1, w-1
+	row := s.vp.YOffset + rel
+	if row >= len(s.rows) {
+		row, col = len(s.rows)-1, w-1
 	}
 	row = max(row, 0)
-	if len(m.logRows) == 0 {
+	if len(s.rows) == 0 {
 		return logPos{}
 	}
-	return logPos{m.logRows[row].line, m.logRows[row].sub, col}
+	return logPos{s.rows[row].line, s.rows[row].sub, col}
 }
 
-// logsMouse handles the left button on the logs text: press starts a
-// selection, motion extends it and release copies it.
+// logsMouse handles the left button on the text of the active surface (logs
+// or Config): press starts a selection, motion extends it and release copies it.
 func (m *model) logsMouse(msg tea.MouseMsg) tea.Cmd {
 	switch msg.Action {
 	case tea.MouseActionPress:
 		m.clearSelection()
-		m.logNotice = ""
+		m.logNotice, m.noticeFor = "", ""
 		if pos, ok := m.logPosAt(msg.X, msg.Y); ok {
 			m.logDrag, m.logAnchor, m.logHead = true, pos, pos
+			m.selOwner = m.surfaceName()
 		}
 	case tea.MouseActionMotion:
 		if msg.Button != tea.MouseButtonLeft {
@@ -628,7 +713,10 @@ func (m *model) logsMouse(msg tea.MouseMsg) tea.Cmd {
 		m.logDrag = false
 		m.logSel = m.logHead != m.logAnchor
 		if r1, c1, r2, c2, ok := m.selRange(); ok {
-			if text := selectionText(m.logRows, r1, c1, r2, c2); text != "" {
+			if text := selectionText(m.surface().rows, r1, c1, r2, c2); text != "" {
+				if isConfigSurface(m.selOwner) {
+					m.noticeFor = m.selOwner
+				}
 				return copyCmd(m.copy, text)
 			}
 		}
@@ -636,22 +724,29 @@ func (m *model) logsMouse(msg tea.MouseMsg) tea.Cmd {
 	return nil
 }
 
+// highlightedRows renders the rows [top,end) of a surface with the selection
+// in reverse video.
+func (m model) highlightedRows(rows []logRow, top, end int) []string {
+	r1, c1, r2, c2, sel := m.selRange()
+	lines := make([]string, 0, end-top)
+	for r := top; r < end; r++ {
+		text := rows[r].text
+		if sel && r >= r1 && r <= r2 {
+			if a, b := selCols(rows[r].width, r, r1, c1, r2, c2); a < b {
+				text = highlightRow(text, a, b, rows[r].width)
+			}
+		}
+		lines = append(lines, text)
+	}
+	return lines
+}
+
 // logsView renders the visible rows, with the selection in reverse video.
 func (m model) logsView() string {
 	w, h := m.logsViewport.Width, m.logsViewport.Height
 	top := min(max(m.logsViewport.YOffset, 0), len(m.logRows))
 	end := min(top+h, len(m.logRows))
-	r1, c1, r2, c2, sel := m.selRange()
-	lines := make([]string, 0, end-top)
-	for r := top; r < end; r++ {
-		text := m.logRows[r].text
-		if sel && r >= r1 && r <= r2 {
-			if a, b := selCols(m.logRows[r].width, r, r1, c1, r2, c2); a < b {
-				text = highlightRow(text, a, b, m.logRows[r].width)
-			}
-		}
-		lines = append(lines, text)
-	}
+	lines := m.highlightedRows(m.logRows, top, end)
 	return lipgloss.NewStyle().Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(strings.Join(lines, "\n"))
 }
 
@@ -1235,6 +1330,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // A message updateAsync does not finish (a resize, an unknown type) goes to
 // forwardToFocused, like a key no global handler took.
 func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.dispatch(msg)
+	if nm, ok := next.(model); ok {
+		nm.syncSelection() // a selection never outlives the text it points at
+		return nm, cmd
+	}
+	return next, cmd
+}
+
+func (m model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		return m.updateKey(msg)
@@ -1498,7 +1602,7 @@ func (m *model) pressPane(p pane, msg tea.MouseMsg) tea.Cmd {
 		return m.clickList(p, msg.X, msg.Y)
 	}
 	cmd := m.focusPane(p)
-	if p == paneInfo && m.logsTextVisible() {
+	if p == paneInfo && m.textVisible() {
 		logs := m.logsMouse(msg)
 		return tea.Batch(cmd, logs)
 	}
@@ -2088,7 +2192,7 @@ func (m model) containerTabs() string {
 		}
 	}
 	headers = append(headers, inactiveTab.Render(keyHelp+" keys"))
-	if m.logNotice != "" && m.logsActive() {
+	if m.logNotice != "" && m.noticeVisible() {
 		// room left in the panel (width - border - padding), minus the tabs
 		_, rightWidth, _, _ := m.layout()
 		room := rightWidth - 6 - lipgloss.Width(lipgloss.JoinHorizontal(lipgloss.Left, headers...)) - 2
@@ -2098,6 +2202,16 @@ func (m model) containerTabs() string {
 		}
 	}
 	return lipgloss.JoinHorizontal(lipgloss.Left, headers...)
+}
+
+// noticeVisible reports whether the copy notice belongs to the tab on screen:
+// a logs copy shows on the Logs tab, a Config copy only on the Config of the
+// same container.
+func (m model) noticeVisible() bool {
+	if m.noticeFor != "" {
+		return m.noticeFor == m.surfaceName()
+	}
+	return m.logsActive()
 }
 
 func main() {
@@ -3529,10 +3643,11 @@ var commands = []command{
 	{keys: "enter", msg: msgEnter, desc: "Reload the current tab", section: secDetails, when: whenDetailsOfContainer, state: stateNeedContainer},
 	{keys: "[", msg: runeMsg("["), desc: "Previous tab (Info / Logs / Stats / Config)", section: secDetails, when: whenDetailsOfContainer},
 	{keys: "]", msg: runeMsg("]"), desc: "Next tab (Info / Logs / Stats / Config)", section: secDetails, when: whenDetailsOfContainer},
-	{keys: "esc", msg: msgEsc, desc: "Back to the list (first clears a logs selection)", section: secDetails, when: whenDetailsFocused},
+	{keys: "esc", msg: msgEsc, desc: "Back to the list (first clears a text selection)", section: secDetails, when: whenDetailsFocused},
 	{keys: "↑/↓", desc: "Scroll the logs (also the mouse wheel)", section: secDetails, when: whenLogs},
 	{keys: "drag", desc: "Select logs text and copy it", section: secDetails, when: whenLogs},
 	{keys: "↑/↓", desc: "Scroll the config (also the mouse wheel)", section: secDetails, when: whenConfig},
+	{keys: "drag", desc: "Select config text and copy it", section: secDetails, when: whenConfig},
 	{keys: "—", desc: "Read-only: pick items in their panel", section: secDetails, when: whenDetailsOfOther},
 
 	// Global
@@ -4098,6 +4213,7 @@ func formatInfo(d container.ContainerDetails) string {
 func (m *model) applyConfig(id, text string, err error) {
 	same := m.cfgID == id
 	m.cfgID = id
+	old := m.cfgLines
 	if err != nil {
 		m.cfgErr = fmt.Sprintf("Error inspecting container %s: %v", id, err)
 		m.cfgLines = nil
@@ -4105,7 +4221,10 @@ func (m *model) applyConfig(id, text string, err error) {
 		m.cfgErr = ""
 		m.cfgLines = strings.Split(text, "\n")
 	}
-	m.cfgRows, m.cfgStarts = nil, nil
+	if !same || !slices.Equal(old, m.cfgLines) {
+		m.clearSelection() // positions refer to the old text
+	}
+	m.cfgRows, m.cfgText, m.cfgStarts = nil, nil, nil
 	m.renderConfig()
 	if !same {
 		m.cfgViewport.GotoTop()
@@ -4126,13 +4245,18 @@ func (m *model) renderConfig() {
 		}
 	}
 	rows := make([]string, 0, len(m.cfgLines))
+	text := make([]logRow, 0, len(m.cfgLines))
 	starts := make([]int, 0, len(m.cfgLines)+1)
-	for _, l := range m.cfgLines {
+	for i, l := range m.cfgLines {
 		starts = append(starts, len(rows))
-		rows = append(rows, wrapJSONLine(l, w)...)
+		for _, r := range wrapJSONLine(l, w) {
+			r.line = i
+			rows = append(rows, r.text)
+			text = append(text, r)
+		}
 	}
 	starts = append(starts, len(rows))
-	m.cfgRows, m.cfgStarts, m.cfgWrapW = rows, starts, w
+	m.cfgRows, m.cfgText, m.cfgStarts, m.cfgWrapW = rows, text, starts, w
 	m.cfgViewport.SetContent(strings.Join(rows, "\n"))
 	if hasTop && topLine+1 < len(starts) {
 		n := starts[topLine+1] - starts[topLine]
@@ -4159,27 +4283,27 @@ func (m model) configView(width int) string {
 	top := min(max(m.cfgViewport.YOffset, 0), len(m.cfgRows))
 	end := min(top+h, len(m.cfgRows))
 	w := m.cfgViewport.Width
-	text := lipgloss.NewStyle().Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(strings.Join(m.cfgRows[top:end], "\n"))
+	text := lipgloss.NewStyle().Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(strings.Join(m.highlightedRows(m.cfgText, top, end), "\n"))
 	bar := termui.Scrollbar(h, len(m.cfgRows), m.cfgViewport.YOffset)
 	return lipgloss.JoinHorizontal(lipgloss.Top, text, bar)
 }
 
-// wrapJSONLine hard-wraps a JSON line to width cells and colors every row. The
+// wrapJSONLine hard-wraps a JSON line to width cells and colors every row (the
+// text of each returned row; plain and width describe the visible text). The
 // line is colored first and cut afterwards, so a wrapped string keeps its color
 // on every row. If wrapping ever changed the text, rows are colored alone.
-func wrapJSONLine(line string, width int) []string {
-	parts := wrapRows(line, width)
-	rows := make([]string, len(parts))
+func wrapJSONLine(line string, width int) []logRow {
+	rows := wrapRows(line, width)
 	spans := termui.JSONSpans(line)
 	pos := 0
-	for i, p := range parts {
+	for i, p := range rows {
 		if !strings.HasPrefix(line[pos:], p.plain) {
-			for j, q := range parts { // not a plain cut: color each row on its own
-				rows[j] = termui.ColorizeJSONLine(q.plain)
+			for j := range rows { // not a plain cut: color each row on its own
+				rows[j].text = termui.ColorizeJSONLine(rows[j].plain)
 			}
 			return rows
 		}
-		rows[i] = termui.RenderSpans(spans, pos, pos+len(p.plain))
+		rows[i].text = termui.RenderSpans(spans, pos, pos+len(p.plain))
 		pos += len(p.plain)
 	}
 	return rows
