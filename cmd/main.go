@@ -22,6 +22,7 @@ import (
 
 	container "lazycontainer/pkg/container"
 	image "lazycontainer/pkg/image"
+	network "lazycontainer/pkg/network"
 	volume "lazycontainer/pkg/volume"
 )
 
@@ -38,6 +39,9 @@ const (
 	// volume. Volumes live in the images pane (paneImages), never take focus
 	// on their own.
 	paneVolumes = paneCount
+
+	// paneNetworks is the same for a network (read-only details).
+	paneNetworks = paneCount + 1
 )
 
 // paneStyle draws the focused panel with a thick, bright border so it stands
@@ -77,9 +81,10 @@ type model struct {
 	confirm      *confirmState // deletion waiting for y/n; while set it owns the keyboard
 	deleting     bool          // a deletion is running
 
-	// pane 2 shows the images or, with volumesView, the volumes. In-use state
-	// is never stored here: it is computed from containers at render time.
-	volumesView bool
+	// pane 2 shows the table of its active tab (pane2). In-use state of volumes
+	// and networks is never stored here: it is computed from containers at
+	// render time.
+	pane2       pane2Tab
 	volumeTable table.Model
 	volumes     []volume.Volume
 	volShown    []table.Row     // rows given to volumeTable, to skip redraws
@@ -92,6 +97,17 @@ type model struct {
 	listVolumes   func() ([]volume.Volume, error)
 	deleteVolumes func(names ...string) error
 	volConfirm    *volConfirmState // volume deletion waiting for y/n; owns the keyboard like confirm
+
+	// networks (pane 2, third tab): read-only list, read when the tab is entered
+	networkTable table.Model
+	networks     []network.Network
+	netShown     []table.Row // rows given to networkTable, to skip redraws
+	netLoaded    bool        // a list answer arrived
+	netLoading   bool        // a list is being read
+	netErr       string      // last list error, "" when it worked
+	netGen       int         // bumped per list request, drops stale answers
+
+	listNetworks func() ([]network.Network, error)
 
 	infoBox string
 
@@ -658,17 +674,63 @@ func (m *model) focusPane(p pane) tea.Cmd {
 	m.containersTable.Blur()
 	m.imageTable.Blur()
 	m.volumeTable.Blur()
+	m.networkTable.Blur()
 	switch p {
 	case paneContainers:
 		m.containersTable.Focus()
 	case paneImages:
-		if m.volumesView {
+		switch m.pane2 {
+		case tabVolumes:
 			m.volumeTable.Focus()
-		} else {
+		case tabNetworks:
+			m.networkTable.Focus()
+		default:
 			m.imageTable.Focus()
 		}
 	}
 	return nil
+}
+
+// navTarget maps a panel-navigation key to the panel it focuses (lazygit
+// style): h/left/shift+tab go to the previous panel, l/right/tab to the next
+// (both wrap), 1/2/3 jump and 0 is the main view (the details panel). esc goes
+// back from the details panel to the panel that feeds it (m.source). ok is
+// false for any other key and for esc outside the details panel.
+func (m model) navTarget(k string) (target pane, ok bool) {
+	switch k {
+	case "h", "left", "shift+tab":
+		return (m.focus + paneCount - 1) % paneCount, true
+	case "l", "right", "tab":
+		return (m.focus + 1) % paneCount, true
+	case "1":
+		return paneContainers, true
+	case "2":
+		return paneImages, true
+	case "3", "0":
+		return paneInfo, true
+	case "esc":
+		if m.focus != paneInfo {
+			return 0, false
+		}
+		if m.source == paneContainers {
+			return paneContainers, true
+		}
+		return paneImages, true
+	}
+	return 0, false
+}
+
+// navigate is the single place every panel-navigation key goes through. It
+// only moves the keyboard focus; jumping to the focused panel does nothing.
+func (m *model) navigate(k string) (tea.Cmd, bool) {
+	target, ok := m.navTarget(k)
+	if !ok {
+		return nil, false
+	}
+	if target == m.focus {
+		return nil, true
+	}
+	return m.focusPane(target), true
 }
 
 var containerTabs = []string{containerInfoTab, containerLogsTab, containerStatsTab, containerConfigTab}
@@ -905,6 +967,7 @@ func (m *model) setContainers(containers []container.Container) {
 	}
 	m.containers = containers
 	m.refreshVolumeRows() // in-use state follows the containers
+	m.refreshNetworkRows()
 	var tableRows []table.Row
 	m.rows, tableRows = buildGroupRows(containers, m.pending, m.collapsed)
 	if reflect.DeepEqual(tableRows, m.shownRows) {
@@ -1063,6 +1126,9 @@ func (m *model) resize(width, height int) {
 	m.containersTable.SetHeight(max(3, topHeight-2))
 	m.imageTable.SetHeight(max(3, bottomHeight-2))
 	m.volumeTable.SetHeight(max(3, bottomHeight-2))
+	m.networkTable.SetColumns(networkColumns(m.networkTable.Columns(), leftWidth-2))
+	m.networkTable.SetHeight(max(3, bottomHeight-2))
+	m.refreshNetworkRows() // the subnet text depends on the column width
 
 	// info box: border (2) + horizontal padding (4); tabs row (1) + border (2)
 	// 1 column is reserved for the scrollbar
@@ -1270,6 +1336,20 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.volErr = ""
 		m.setVolumes(msg.volumes)
 		return m, nil
+	case networksListMsg:
+		if msg.gen != m.netGen {
+			return m, nil // answer of a list that was replaced
+		}
+		m.netLoading = false
+		if msg.err != nil {
+			m.netErr = msg.err.Error()
+			m.networkNotice("Error listing networks: " + m.netErr)
+			m.refreshNetworkRows()
+			return m, nil
+		}
+		m.netErr = ""
+		m.setNetworks(msg.networks)
+		return m, nil
 	case volumesDeletedMsg:
 		m.deleting = false
 		m.volLoading = false
@@ -1334,7 +1414,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.deleting {
 				return m, nil // one deletion at a time
 			}
-			if m.volumesView {
+			switch m.pane2 {
+			case tabNetworks:
+				return m, nil // networks are read-only; d must not reach the table either
+			case tabVolumes:
 				if msg.String() == keyDelete {
 					m.askDeleteVolumes()
 				}
@@ -1352,45 +1435,53 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.focus == paneContainers {
 				return m, m.toggleGroup()
 			}
-			if m.focus == paneImages && m.volumesView {
+			if m.focus == paneImages && m.pane2 == tabVolumes {
 				m.toggleMark()
 				return m, nil
+			}
+			if m.focus == paneImages && m.pane2 == tabNetworks {
+				return m, nil // nothing to mark; it is not a page down either
 			}
 		case "esc":
 			if m.focus == paneInfo && (m.logSel || m.logDrag) {
 				m.clearSelection()
 				return m, nil
 			}
-		case "tab":
-			return m, m.focusPane((m.focus + 1) % paneCount)
-		case "shift+tab":
-			return m, m.focusPane((m.focus + paneCount - 1) % paneCount)
+			cmd, _ := m.navigate("esc")
+			return m, cmd
+		case "h", "l", "left", "right", "tab", "shift+tab", "1", "2", "3", "0":
+			// panel navigation: handled here so the keys never reach the
+			// tables or the viewports (which bind h/l/left/right to scrolling)
+			cmd, _ := m.navigate(msg.String())
+			return m, cmd
 		case "q", "ctrl+c":
 			m.stopLogs()
 			return m, tea.Quit
-		case "left", "right", "[", "]":
-			// the same keys switch the tabs of every tabbed panel. Pane 2 has
-			// Images/Volumes; the container tabs work from the details panel
-			// while it shows a container, and left/right also from the
-			// containers list (pane 1 has no tabs of its own: [ ] do nothing).
-			s := msg.String()
+		case "[", "]":
+			// the only tab keys. Pane 2 has Images/Volumes/Networks; the
+			// container tabs work from the details panel while it shows a
+			// container and also from the containers list (pane 1 has no tabs
+			// of its own), where they show the selected container.
 			dir := 1
-			if s == "left" || s == "[" {
+			if msg.String() == "[" {
 				dir = -1
 			}
 			switch {
 			case m.focus == paneImages:
 				return m, m.switchPane2Tab(m.pane2Index() + dir)
-			case (m.focus == paneContainers && (s == "left" || s == "right")) || (m.focus == paneInfo && m.source == paneContainers):
+			case m.focus == paneContainers || m.source == paneContainers:
 				m.source = paneContainers
 				return m, m.cycleTab(dir)
 			}
 		case "enter":
 			switch m.focus {
 			case paneImages:
-				if m.volumesView {
+				switch m.pane2 {
+				case tabVolumes:
 					m.loadVolumeInfo()
-				} else {
+				case tabNetworks:
+					m.loadNetworkInfo()
+				default:
 					m.loadImageInfo()
 				}
 			case paneContainers:
@@ -1414,9 +1505,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmd = tea.Batch(cmd, m.startStats())
 		}
 	case paneImages:
-		if m.volumesView {
+		switch m.pane2 {
+		case tabVolumes:
 			m.volumeTable, cmd = m.volumeTable.Update(msg)
-		} else {
+		case tabNetworks:
+			m.networkTable, cmd = m.networkTable.Update(msg)
+		default:
 			m.imageTable, cmd = m.imageTable.Update(msg)
 		}
 	case paneInfo:
@@ -1499,13 +1593,22 @@ func (m *model) clickList(p pane, x, y int) tea.Cmd {
 		m.containersTable.SetCursor(i)
 		return m.openSelectedContainer()
 	case paneImages:
-		if m.volumesView {
+		switch m.pane2 {
+		case tabVolumes:
 			i, ok := tableRowAt(m.volumeTable, y-top-1)
 			if !ok || i >= len(m.volumes) {
 				return nil
 			}
 			m.volumeTable.SetCursor(i)
 			m.loadVolumeInfo()
+			return nil
+		case tabNetworks:
+			i, ok := tableRowAt(m.networkTable, y-top-1)
+			if !ok || i >= len(m.networks) {
+				return nil
+			}
+			m.networkTable.SetCursor(i)
+			m.loadNetworkInfo()
 			return nil
 		}
 		i, ok := tableRowAt(m.imageTable, y-top-1)
@@ -1563,8 +1666,11 @@ func (m model) View() string {
 	_, rightWidth, topHeight, bottomHeight := m.layout()
 
 	pane2 := m.imageTable.View()
-	if m.volumesView {
+	switch m.pane2 {
+	case tabVolumes:
 		pane2 = m.volumeTable.View()
+	case tabNetworks:
+		pane2 = m.networkTable.View()
 	}
 	leftWidth, _, _, _ := m.layout()
 	box2 := paneStyle(m.focus == paneImages).Height(bottomHeight - 2).MaxHeight(bottomHeight).Render(pane2)
@@ -1809,10 +1915,20 @@ func main() {
 		Bold(false)
 	volumeTable.SetStyles(styleVolumes)
 
+	// Networks table (pane 2, third tab)
+	networkTable := table.New(
+		table.WithColumns([]table.Column{{Title: nameTitle, Width: 10}, {Title: "", Width: 15}}),
+		table.WithFocused(false),
+		table.WithHeight(5),
+	)
+	networkTable.SetStyles(styleVolumes)
+
 	m := model{
 		containersTable: containersTable,
 		imageTable:      imageTable,
 		volumeTable:     volumeTable,
+		networkTable:    networkTable,
+		listNetworks:    network.ListAll,
 		listVolumes:     volume.ListAll,
 		deleteVolumes:   volume.Delete,
 		containerTab:    containerInfoTab,
@@ -2325,19 +2441,264 @@ func listVolumesCmd(gen int, list func() ([]volume.Volume, error)) tea.Cmd {
 	}
 }
 
-// pane2Tabs are the tabs of pane 2, in order. Index 0 is the images view and
-// index 1 the volumes view (model.volumesView). To add a tab: append its name
-// here, make pane2Index return its index, draw its table in View, and extend
-// switchPane2Tab (and the table switch in focusPane/update).
-var pane2Tabs = []string{"Images", "Volumes"}
+// --- networks ---
 
-// pane2Index is the active tab of pane 2.
-func (m model) pane2Index() int {
-	if m.volumesView {
-		return 1
+// networkUsage returns the containers, in any state, that reference the named
+// network (configured or attached), sorted by ID.
+func networkUsage(containers []container.Container, name string) []container.Container {
+	var users []container.Container
+	for _, c := range containers {
+		for _, n := range c.Networks {
+			if n == name {
+				users = append(users, c)
+				break
+			}
+		}
 	}
-	return 0
+	sort.SliceStable(users, func(a, b int) bool { return users[a].ID < users[b].ID })
+	return users
 }
+
+// networkUsers returns the IDs of the containers that reference the network,
+// sorted.
+func networkUsers(containers []container.Container, name string) []string {
+	var ids []string
+	for _, c := range networkUsage(containers, name) {
+		ids = append(ids, c.ID)
+	}
+	return ids
+}
+
+const (
+	markNetInUse  = "● "
+	markNetUnused = "○ "
+)
+
+// networkRows builds the table rows and the title of the first column, in the
+// CLI's order. In-use state comes from the given containers.
+func networkRows(nets []network.Network, containers []container.Container) ([]table.Row, string) {
+	rows := make([]table.Row, len(nets))
+	unused := 0
+	for i, n := range nets {
+		mark := markNetInUse
+		if len(networkUsers(containers, n.Name)) == 0 {
+			mark = markNetUnused
+			unused++
+		}
+		rows[i] = table.Row{mark + n.Name, n.IPv4Subnet}
+	}
+	title := nameTitle
+	if unused > 0 {
+		title = fmt.Sprintf("%s · %d unused", nameTitle, unused)
+	}
+	return rows, title
+}
+
+// networkColumns sizes the two columns for a table `inner` cells wide (cells
+// add 2 columns of padding each). The name has priority: the subnet gets the
+// rest, up to the 15 cells of a /24 with a prefix, and shrinks to a single
+// cell when the room is tight.
+func networkColumns(cols []table.Column, inner int) []table.Column {
+	if len(cols) < 2 {
+		return cols
+	}
+	const subnetMax, nameMin = 15, 12
+	avail := max(2, inner-4)
+	sub := min(subnetMax, avail-nameMin)
+	if sub < 4 {
+		sub = 1
+	}
+	cols[1].Width = sub
+	cols[0].Width = max(1, avail-sub)
+	return cols
+}
+
+// fitSubnet shortens "192.168.64.0/24" to "192.168.64.0" when the column is
+// too narrow for the prefix length; the table cuts what still does not fit.
+func fitSubnet(subnet string, width int) string {
+	if len(subnet) <= width {
+		return subnet
+	}
+	if i := strings.IndexByte(subnet, '/'); i > 0 {
+		return subnet[:i]
+	}
+	return subnet
+}
+
+// refreshNetworkRows redraws the network table from the current list and
+// containers. The cursor stays where it is (clamped).
+func (m *model) refreshNetworkRows() {
+	cols := m.networkTable.Columns()
+	if len(cols) == 0 {
+		return
+	}
+	rows, title := networkRows(m.networks, m.containers)
+	for _, r := range rows {
+		r[1] = fitSubnet(r[1], cols[1].Width)
+	}
+	if len(m.networks) == 0 {
+		switch {
+		case m.netLoading:
+			rows = []table.Row{{"Loading networks...", ""}}
+		case m.netErr != "":
+			rows = []table.Row{{"Could not list networks", ""}}
+		default:
+			rows = []table.Row{{"No networks", ""}}
+		}
+	}
+	if cols[0].Title != title {
+		cols = append([]table.Column(nil), cols...) // never write into a slice other copies of the model share
+		cols[0].Title = title
+		m.networkTable.SetColumns(cols)
+	}
+	if !reflect.DeepEqual(rows, m.netShown) {
+		m.netShown = rows
+		m.networkTable.SetRows(rows)
+	}
+	if m.networkTable.Cursor() >= len(rows) {
+		m.networkTable.SetCursor(len(rows) - 1)
+	}
+}
+
+// selectedNetwork returns the network under the cursor of the network table.
+func (m model) selectedNetwork() (network.Network, bool) {
+	i := m.networkTable.Cursor()
+	if i < 0 || i >= len(m.networks) {
+		return network.Network{}, false
+	}
+	return m.networks[i], true
+}
+
+// setNetworks replaces the list. The cursor stays on the same name, or keeps
+// its index (clamped) when it is gone.
+func (m *model) setNetworks(nets []network.Network) {
+	prev, hadPrev := m.selectedNetwork()
+	idx := m.networkTable.Cursor()
+	m.networks, m.netLoaded = nets, true
+	m.refreshNetworkRows()
+	if len(nets) == 0 {
+		m.networkTable.SetCursor(0)
+		return
+	}
+	cursor := min(max(idx, 0), len(nets)-1)
+	if hadPrev {
+		for i, n := range nets {
+			if n.Name == prev.Name {
+				cursor = i
+				break
+			}
+		}
+	}
+	m.networkTable.SetCursor(cursor)
+}
+
+// networkNotice shows a message about networks in the details panel.
+func (m *model) networkNotice(msg string) {
+	m.source = paneNetworks
+	m.infoBox = msg
+}
+
+// networksListMsg is the answer of listNetworksCmd.
+type networksListMsg struct {
+	gen      int
+	networks []network.Network
+	err      error
+}
+
+func listNetworksCmd(gen int, list func() ([]network.Network, error)) tea.Cmd {
+	return func() tea.Msg {
+		if list == nil {
+			return networksListMsg{gen: gen, err: errors.New("listing is not available")}
+		}
+		nets, err := list()
+		return networksListMsg{gen: gen, networks: nets, err: err}
+	}
+}
+
+// loadNetworkInfo shows the selected network in the details panel. Everything
+// comes from the list; the status from the live containers at that moment (the
+// details are not refreshed afterwards).
+func (m *model) loadNetworkInfo() {
+	m.source = paneNetworks
+	n, ok := m.selectedNetwork()
+	if !ok {
+		m.infoBox = "No network selected"
+		return
+	}
+	m.infoBox = networkDetails(n, m.containers)
+}
+
+const builtinRoleLabel = "com.apple.container.resource.role"
+
+// networkDetails is the text of the details panel for a network. Fields the
+// CLI did not give are omitted.
+func networkDetails(n network.Network, containers []container.Container) string {
+	status := "Unused"
+	if users := networkUsage(containers, n.Name); len(users) > 0 {
+		parts := make([]string, len(users))
+		for i, c := range users {
+			parts[i] = fmt.Sprintf("%s (%s)", c.ID, c.State)
+		}
+		status = "In use by: " + strings.Join(parts, ", ")
+	}
+	created := n.Created
+	if t, err := time.Parse(time.RFC3339, n.Created); err == nil {
+		created = t.Local().Format("Mon, 02 Jan 2006 15:04:05 -07")
+	}
+	lines := []string{"Name: " + n.Name}
+	if n.Labels[builtinRoleLabel] == "builtin" {
+		lines = append(lines, "Role: builtin")
+	}
+	lines = append(lines, "Status: "+status)
+	for _, f := range []struct{ label, value string }{
+		{"Mode", n.Mode},
+		{"IPv4 subnet", n.IPv4Subnet},
+		{"IPv4 gateway", n.IPv4Gateway},
+		{"IPv6 subnet", n.IPv6Subnet},
+		{"Plugin", n.Plugin},
+		{"Created", created},
+	} {
+		if f.value != "" {
+			lines = append(lines, f.label+": "+f.value)
+		}
+	}
+	for _, kv := range []struct {
+		label string
+		m     map[string]string
+	}{{"Labels", n.Labels}, {"Options", n.Options}} {
+		if len(kv.m) == 0 {
+			continue
+		}
+		keys := make([]string, 0, len(kv.m))
+		for k := range kv.m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		lines = append(lines, kv.label+":")
+		for _, k := range keys {
+			lines = append(lines, fmt.Sprintf("  %s=%s", k, kv.m[k]))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// pane2Tab is the active tab of pane 2.
+type pane2Tab int
+
+const (
+	tabImages pane2Tab = iota
+	tabVolumes
+	tabNetworks
+)
+
+// pane2Tabs are the labels of the tabs of pane 2, in the order of pane2Tab.
+// To add a tab: add its pane2Tab constant and label here, give it a table
+// (focusPane, resize, update, View, clickList), extend switchPane2Tab for its
+// load, and add registry entries plus effectCases.
+var pane2Tabs = []string{"Images", "Volumes", "Networks"}
+
+// pane2Index is the index of the active tab of pane 2 in pane2Tabs.
+func (m model) pane2Index() int { return int(m.pane2) }
 
 // pane2Spans is where the tab labels sit in the top border of pane 2.
 func (m model) pane2Spans() []tabSpan {
@@ -2346,30 +2707,37 @@ func (m model) pane2Spans() []tabSpan {
 }
 
 // switchPane2Tab shows the tab `target` of pane 2 (wrapping around, so
-// index+1 and index-1 work). It is the only place that changes the view, for
-// keys and clicks alike. Entering the volumes view reads the list again
-// (volumes are never polled). It does not move the focus; when the pane has
-// it, the table that becomes visible takes the keyboard.
+// index+1 and index-1 work for any number of tabs). It is the only place that
+// changes the view, for keys and clicks alike. Entering the volumes or the
+// networks tab reads its list again (never polled). It does not move the
+// focus; when the pane has it, the table that becomes visible takes the
+// keyboard.
 func (m *model) switchPane2Tab(target int) tea.Cmd {
 	n := len(pane2Tabs)
-	volumes := (target%n+n)%n == 1
-	if volumes == m.volumesView {
+	tab := pane2Tab((target%n + n) % n)
+	if tab == m.pane2 {
 		return nil
 	}
-	m.volumesView = volumes
+	m.pane2 = tab
 	if m.focus == paneImages {
 		m.focusPane(paneImages)
 	}
-	if !volumes {
-		return nil
+	switch tab {
+	case tabVolumes:
+		if m.deleting {
+			return nil // the deletion re-lists when it ends
+		}
+		m.volGen++
+		m.volLoading = true
+		m.refreshVolumeRows()
+		return listVolumesCmd(m.volGen, m.listVolumes)
+	case tabNetworks:
+		m.netGen++
+		m.netLoading = true
+		m.refreshNetworkRows()
+		return listNetworksCmd(m.netGen, m.listNetworks)
 	}
-	if m.deleting {
-		return nil // the deletion re-lists when it ends
-	}
-	m.volGen++
-	m.volLoading = true
-	m.refreshVolumeRows()
-	return listVolumesCmd(m.volGen, m.listVolumes)
+	return nil
 }
 
 // tabSpan is a tab label placed in a border line: columns [start, end) of the
@@ -2754,6 +3122,7 @@ const (
 	secContainers = "Containers"
 	secImages     = "Images"
 	secVolumes    = "Volumes"
+	secNetworks   = "Networks"
 	secDetails    = "Details"
 	secGlobal     = "Global"
 )
@@ -2781,8 +3150,6 @@ var (
 	msgEnter    = tea.KeyMsg{Type: tea.KeyEnter}
 	msgSpace    = tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}
 	msgEsc      = tea.KeyMsg{Type: tea.KeyEsc}
-	msgLeft     = tea.KeyMsg{Type: tea.KeyLeft}
-	msgRight    = tea.KeyMsg{Type: tea.KeyRight}
 	msgTab      = tea.KeyMsg{Type: tea.KeyTab}
 	msgShiftTab = tea.KeyMsg{Type: tea.KeyShiftTab}
 )
@@ -2828,6 +3195,20 @@ func stateNeedVolume(m model) (bool, string) {
 	return true, ""
 }
 
+func stateNeedNetwork(m model) (bool, string) {
+	if _, ok := m.selectedNetwork(); !ok {
+		return false, "No network selected"
+	}
+	return true, ""
+}
+
+func stateJumpTo2(m model) (bool, string) {
+	if m.focus == paneImages {
+		return false, "Panel 2 is already focused"
+	}
+	return true, ""
+}
+
 const reasonDeleting = "A deletion is already running"
 
 func stateDeleteImage(m model) (bool, string) {
@@ -2863,7 +3244,7 @@ func stateDeleteVolumes(m model) (bool, string) {
 func whenDetailsOfContainer(m model) bool { return m.source == paneContainers }
 func whenDetailsOfOther(m model) bool     { return m.source != paneContainers }
 func whenLogs(m model) bool               { return m.logsActive() }
-func whenSelection(m model) bool          { return m.logSel || m.logDrag }
+func whenDetailsFocused(m model) bool     { return m.focus == paneInfo }
 func whenConfig(m model) bool {
 	return m.source == paneContainers && m.containerTab == containerConfigTab
 }
@@ -2878,8 +3259,7 @@ var commands = []command{
 	{keys: keyStart, msg: runeMsg(keyStart), desc: "Start container", section: secContainers, state: stateContainerAction},
 	{keys: keyStop, msg: runeMsg(keyStop), desc: "Stop container", section: secContainers, state: stateContainerAction},
 	{keys: keyRestart, msg: runeMsg(keyRestart), desc: "Restart container", section: secContainers, state: stateContainerAction},
-	{keys: "←", msg: msgLeft, desc: "Previous tab (Info / Logs / Stats / Config)", section: secContainers},
-	{keys: "→", msg: msgRight, desc: "Next tab (Info / Logs / Stats / Config)", section: secContainers},
+	{keys: "[ / ]", msg: runeMsg("]"), desc: "Prev / next tab (Info / Logs / Stats / Config)", section: secContainers},
 	{keys: "↑/↓", desc: "Move selection", section: secContainers},
 	{keys: "click", desc: "Click a row to open it", section: secContainers},
 
@@ -2887,9 +3267,8 @@ var commands = []command{
 	{keys: "enter", msg: msgEnter, desc: "Load details of the selection", section: secImages, state: stateNeedImage},
 	{keys: keyDelete, msg: runeMsg(keyDelete), desc: "Delete selected dangling image", section: secImages, state: stateDeleteImage},
 	{keys: keyDeleteAll, msg: runeMsg(keyDeleteAll), desc: "Delete all dangling images", section: secImages, state: stateDeleteDangling},
-	{keys: "[", msg: runeMsg("["), desc: "Previous tab (Images / Volumes)", section: secImages},
-	{keys: "]", msg: runeMsg("]"), desc: "Next tab (Images / Volumes)", section: secImages},
-	{keys: "←/→", msg: msgRight, desc: "Switch tab (Images / Volumes)", section: secImages},
+	{keys: "[", msg: runeMsg("["), desc: "Previous tab", section: secImages},
+	{keys: "]", msg: runeMsg("]"), desc: "Next tab", section: secImages},
 	{keys: "click tab", desc: "Click a tab to switch", section: secImages},
 	{keys: "↑/↓", desc: "Move selection", section: secImages},
 	{keys: "click", desc: "Click a row to select it and load its details", section: secImages},
@@ -2898,28 +3277,36 @@ var commands = []command{
 	{keys: "enter", msg: msgEnter, desc: "Load details of the selection", section: secVolumes, state: stateNeedVolume},
 	{keys: "space", msg: msgSpace, desc: "Mark / unmark volume", section: secVolumes, state: stateNeedVolume},
 	{keys: keyDelete, msg: runeMsg(keyDelete), desc: "Delete marked volumes (or the selected one)", section: secVolumes, state: stateDeleteVolumes},
-	{keys: "[", msg: runeMsg("["), desc: "Previous tab (Images / Volumes)", section: secVolumes},
-	{keys: "]", msg: runeMsg("]"), desc: "Next tab (Images / Volumes)", section: secVolumes},
-	{keys: "←/→", msg: msgLeft, desc: "Switch tab (Images / Volumes)", section: secVolumes},
+	{keys: "[", msg: runeMsg("["), desc: "Previous tab", section: secVolumes},
+	{keys: "]", msg: runeMsg("]"), desc: "Next tab", section: secVolumes},
 	{keys: "click tab", desc: "Click a tab to switch", section: secVolumes},
 	{keys: "↑/↓", desc: "Move selection", section: secVolumes},
 	{keys: "click", desc: "Click a row to select it and load its details", section: secVolumes},
+
+	// Networks (pane 2, networks view; read-only)
+	{keys: "enter", msg: msgEnter, desc: "Load details of the selection", section: secNetworks, state: stateNeedNetwork},
+	{keys: "[", msg: runeMsg("["), desc: "Previous tab", section: secNetworks},
+	{keys: "]", msg: runeMsg("]"), desc: "Next tab", section: secNetworks},
+	{keys: "click tab", desc: "Click a tab to switch", section: secNetworks},
+	{keys: "↑/↓", desc: "Move selection", section: secNetworks},
+	{keys: "click", desc: "Click a row to select it and load its details", section: secNetworks},
 
 	// Details (pane 3)
 	{keys: "enter", msg: msgEnter, desc: "Reload the current tab", section: secDetails, when: whenDetailsOfContainer, state: stateNeedContainer},
 	{keys: "[", msg: runeMsg("["), desc: "Previous tab (Info / Logs / Stats / Config)", section: secDetails, when: whenDetailsOfContainer},
 	{keys: "]", msg: runeMsg("]"), desc: "Next tab (Info / Logs / Stats / Config)", section: secDetails, when: whenDetailsOfContainer},
-	{keys: "←", msg: msgLeft, desc: "Previous tab (Info / Logs / Stats / Config)", section: secDetails, when: whenDetailsOfContainer},
-	{keys: "→", msg: msgRight, desc: "Next tab (Info / Logs / Stats / Config)", section: secDetails, when: whenDetailsOfContainer},
-	{keys: "esc", msg: msgEsc, desc: "Clear the logs selection", section: secDetails, when: whenSelection},
+	{keys: "esc", msg: msgEsc, desc: "Back to the list (first clears a logs selection)", section: secDetails, when: whenDetailsFocused},
 	{keys: "↑/↓", desc: "Scroll the logs (also the mouse wheel)", section: secDetails, when: whenLogs},
 	{keys: "drag", desc: "Select logs text and copy it", section: secDetails, when: whenLogs},
 	{keys: "↑/↓", desc: "Scroll the config (also the mouse wheel)", section: secDetails, when: whenConfig},
 	{keys: "—", desc: "Read-only: pick items in their panel", section: secDetails, when: whenDetailsOfOther},
 
 	// Global
+	{keys: "h / ←", msg: runeMsg("h"), desc: "Previous panel", section: secGlobal},
+	{keys: "l / →", msg: runeMsg("l"), desc: "Next panel", section: secGlobal},
 	{keys: "tab", msg: msgTab, desc: "Next panel", section: secGlobal},
 	{keys: "shift+tab", msg: msgShiftTab, desc: "Previous panel", section: secGlobal},
+	{keys: "1 2 3 / 0", msg: runeMsg("2"), desc: "Jump to panel 1 / 2 / 3 (0 = 3); enter runs 2", section: secGlobal, state: stateJumpTo2},
 	{keys: "click", desc: "Click a panel to focus it", section: secGlobal},
 	{keys: keyHelp, desc: "Show / hide this keybindings menu", section: secGlobal},
 	{keys: "q, ctrl+c", msg: runeMsg("q"), desc: "Quit", section: secGlobal},
@@ -2941,8 +3328,11 @@ func (m model) commandState(c command) (enabled bool, reason string) {
 func (m model) menuSection() string {
 	switch m.focus {
 	case paneImages:
-		if m.volumesView {
+		switch m.pane2 {
+		case tabVolumes:
 			return secVolumes
+		case tabNetworks:
+			return secNetworks
 		}
 		return secImages
 	case paneInfo:

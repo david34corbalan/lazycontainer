@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	container "lazycontainer/pkg/container"
 	image "lazycontainer/pkg/image"
+	network "lazycontainer/pkg/network"
 	volume "lazycontainer/pkg/volume"
 	"reflect"
 	"sort"
@@ -120,6 +121,9 @@ func TestLogsViewWithScrollbarKeepsSize(t *testing.T) {
 		t.Error("scrollbar thumb not rendered")
 	}
 }
+
+// isVolumes reports whether pane 2 shows the volumes tab.
+func isVolumes(m model) bool { return m.pane2 == tabVolumes }
 
 func newTestModel() model {
 	cols := []table.Column{{Title: "C", Width: 10}, {Title: "", Width: 25}}
@@ -341,10 +345,10 @@ func TestEnterOnContainerMovesFocusToDetails(t *testing.T) {
 		t.Error("stats tab should start sampling on enter")
 	}
 
-	// from the details panel the tabs still switch
-	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	// from the details panel the tabs still switch (with [ ])
+	next, _ = m.Update(key("["))
 	if next.(model).containerTab != containerLogsTab {
-		t.Errorf("left in details panel: tab = %q", next.(model).containerTab)
+		t.Errorf("[ in details panel: tab = %q", next.(model).containerTab)
 	}
 }
 
@@ -2707,6 +2711,7 @@ func TestVolumeUsersIsPureSortedAndAnyState(t *testing.T) {
 
 func TestTabKeysSwitchPane2OnlyWithFocusOnIt(t *testing.T) {
 	f := &fakeVolumes{all: sampleVolumes()}
+	// [ ] with focus on pane 1 cycle the container tabs, never pane 2
 	for _, p := range []pane{paneContainers} {
 		for _, k := range []string{"[", "]"} {
 			m := newTestModel()
@@ -2714,23 +2719,22 @@ func TestTabKeysSwitchPane2OnlyWithFocusOnIt(t *testing.T) {
 			m.focusPane(p)
 			next, cmd := m.Update(key(k))
 			got := next.(model)
-			if got.volumesView || cmd != nil || got.focus != p || got.containerTab != m.containerTab {
-				t.Errorf("%s with focus %d: volumesView=%v cmd=%v tab=%s", k, p, got.volumesView, cmd != nil, got.containerTab)
+			if isVolumes(got) || cmd != nil || got.focus != p || got.containerTab == m.containerTab {
+				t.Errorf("%s with focus %d: volumesView=%v cmd=%v tab=%s", k, p, isVolumes(got), cmd != nil, got.containerTab)
 			}
 		}
 	}
-	// left/right with focus on pane 1 still cycle the container tabs, never pane 2
 	m := runningModel()
 	m.listVolumes = f.list
 	m.getContainer = fakeContainerDetails
 	for _, tc := range []struct {
-		k    tea.KeyType
+		k    string
 		want string
-	}{{tea.KeyRight, containerLogsTab}, {tea.KeyLeft, containerInfoTab}} {
-		next, _ := m.Update(tea.KeyMsg{Type: tc.k})
+	}{{"]", containerLogsTab}, {"[", containerInfoTab}} {
+		next, _ := m.Update(key(tc.k))
 		m = next.(model)
-		if m.containerTab != tc.want || m.volumesView || m.focus != paneContainers {
-			t.Errorf("key %v: tab=%s volumes=%v focus=%d", tc.k, m.containerTab, m.volumesView, m.focus)
+		if m.containerTab != tc.want || isVolumes(m) || m.focus != paneContainers {
+			t.Errorf("key %v: tab=%s volumes=%v focus=%d", tc.k, m.containerTab, isVolumes(m), m.focus)
 		}
 	}
 	if f.listCalls != 0 {
@@ -2738,33 +2742,33 @@ func TestTabKeysSwitchPane2OnlyWithFocusOnIt(t *testing.T) {
 	}
 }
 
-func TestPane2TabKeysToggleBothDirectionsAndRememberView(t *testing.T) {
+func TestPane2TabKeysGoBackAndForthBetweenImagesAndVolumesAndRememberView(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		msg  tea.Msg
+		name       string
+		back, next tea.Msg
 	}{
-		{"]", key("]")}, {"[", key("[")}, {"right", tea.KeyMsg{Type: tea.KeyRight}}, {"left", tea.KeyMsg{Type: tea.KeyLeft}},
+		{"[ ]", key("["), key("]")},
 	} {
 		f := &fakeVolumes{all: sampleVolumes()}
 		m := volumesModel(f)
-		if !m.volumesView || m.focus != paneImages || f.listCalls != 1 {
-			t.Fatalf("%s: setup volumes=%v focus=%d calls=%d", tc.name, m.volumesView, m.focus, f.listCalls)
+		if !isVolumes(m) || m.focus != paneImages || f.listCalls != 1 {
+			t.Fatalf("%s: setup volumes=%v focus=%d calls=%d", tc.name, isVolumes(m), m.focus, f.listCalls)
 		}
 		m = selectVolume(m, "scratch")
 		m, _ = press(t, m, spaceKey()) // a mark must survive the switches
-		m, cmd := press(t, m, tc.msg)
-		if m.volumesView || cmd != nil || m.focus != paneImages || !m.imageTable.Focused() || m.volumeTable.Focused() {
-			t.Errorf("%s to images: volumes=%v cmd=%v focus=%d", tc.name, m.volumesView, cmd != nil, m.focus)
+		m, cmd := press(t, m, tc.back)
+		if m.pane2 != tabImages || cmd != nil || m.focus != paneImages || !m.imageTable.Focused() || m.volumeTable.Focused() {
+			t.Errorf("%s to images: pane2=%v cmd=%v focus=%d", tc.name, m.pane2, cmd != nil, m.focus)
 		}
 		// remembered while focus moves around
 		m.focusPane(paneContainers)
 		m.focusPane(paneImages)
-		if m.volumesView {
+		if m.pane2 != tabImages {
 			t.Errorf("%s: view not remembered", tc.name)
 		}
-		m, cmd = press(t, m, tc.msg)
-		if !m.volumesView || cmd == nil || m.focus != paneImages || !m.volumeTable.Focused() || m.imageTable.Focused() {
-			t.Errorf("%s back to volumes: volumes=%v cmd=%v focus=%d", tc.name, m.volumesView, cmd != nil, m.focus)
+		m, cmd = press(t, m, tc.next)
+		if !isVolumes(m) || cmd == nil || m.focus != paneImages || !m.volumeTable.Focused() || m.imageTable.Focused() {
+			t.Errorf("%s back to volumes: pane2=%v cmd=%v focus=%d", tc.name, m.pane2, cmd != nil, m.focus)
 		}
 		if f.listCalls != 1 {
 			t.Errorf("%s: listing must be a command, not run in Update (calls=%d)", tc.name, f.listCalls)
@@ -2784,15 +2788,15 @@ func TestVNoLongerSwitchesAnything(t *testing.T) {
 	before := ansi.Strip(m.View())
 	next, cmd := m.Update(key("v"))
 	got := next.(model)
-	if got.volumesView || cmd != nil || f.listCalls != 0 || got.focus != paneImages || ansi.Strip(got.View()) != before {
-		t.Errorf("v on images: volumes=%v cmd=%v calls=%d", got.volumesView, cmd != nil, f.listCalls)
+	if isVolumes(got) || cmd != nil || f.listCalls != 0 || got.focus != paneImages || ansi.Strip(got.View()) != before {
+		t.Errorf("v on images: volumes=%v cmd=%v calls=%d", isVolumes(got), cmd != nil, f.listCalls)
 	}
 	vm := volumesModel(f)
 	calls := f.listCalls
 	next, cmd = vm.Update(key("v"))
 	got = next.(model)
-	if !got.volumesView || cmd != nil || f.listCalls != calls {
-		t.Errorf("v on volumes: volumes=%v cmd=%v", got.volumesView, cmd != nil)
+	if !isVolumes(got) || cmd != nil || f.listCalls != calls {
+		t.Errorf("v on volumes: volumes=%v cmd=%v", isVolumes(got), cmd != nil)
 	}
 	for _, c := range commands {
 		if c.keys == "v" {
@@ -2813,7 +2817,7 @@ func TestPane2Tabs(t *testing.T) {
 	for _, st := range seq {
 		next, cmd := m.Update(key(st.k))
 		m = next.(model)
-		if m.containerTab != st.want || m.focus != paneInfo || m.volumesView {
+		if m.containerTab != st.want || m.focus != paneInfo || isVolumes(m) {
 			t.Fatalf("%s: tab=%s", st.k, m.containerTab)
 		}
 		_ = cmd
@@ -2825,7 +2829,7 @@ func TestPane2Tabs(t *testing.T) {
 		for _, k := range []string{"[", "]"} {
 			next, cmd := d.Update(key(k))
 			got := next.(model)
-			if cmd != nil || got.containerTab != d.containerTab || got.volumesView != d.volumesView || got.infoBox != d.infoBox || got.source != d.source || got.focus != paneInfo {
+			if cmd != nil || got.containerTab != d.containerTab || isVolumes(got) != isVolumes(d) || got.infoBox != d.infoBox || got.source != d.source || got.focus != paneInfo {
 				t.Errorf("%s %s must do nothing", name, k)
 			}
 		}
@@ -3180,7 +3184,7 @@ func TestVolumeConfirmCancelAndIgnoredKeys(t *testing.T) {
 		cursor := m.volumeTable.Cursor()
 		next, cmd := m.Update(k)
 		got := next.(model)
-		if got.volConfirm == nil || cmd != nil || got.deleting || got.focus != paneImages || got.volumeTable.Cursor() != cursor || got.menu != nil || !got.volumesView || len(got.marked) != 0 {
+		if got.volConfirm == nil || cmd != nil || got.deleting || got.focus != paneImages || got.volumeTable.Cursor() != cursor || got.menu != nil || !isVolumes(got) || len(got.marked) != 0 {
 			t.Errorf("%s: not ignored", name)
 		}
 	}
@@ -3513,6 +3517,9 @@ func menuModels(t *testing.T) map[string]model {
 	volInfo := volumesModel(fv)
 	volInfo.loadVolumeInfo()
 	volInfo.focusPane(paneInfo)
+	netInfo := networksModel(&fakeNetworks{all: sampleNetworks()})
+	netInfo.loadNetworkInfo()
+	netInfo.focusPane(paneInfo)
 	var copied []string
 	sel := copyModel(&copied)
 	sel.appendLogs([]string{"hello world"})
@@ -3527,6 +3534,8 @@ func menuModels(t *testing.T) map[string]model {
 		"containers":             runningModel(),
 		"images":                 imagesModel(fi),
 		"volumes":                volumesModel(fv),
+		"networks":               networksModel(&fakeNetworks{all: sampleNetworks()}),
+		"details-net":            netInfo,
 		"details-cont":           details,
 		"details-image":          imgInfo,
 		"details-vol":            volInfo,
@@ -3672,7 +3681,7 @@ func TestMenuListsVolumeShortcuts(t *testing.T) {
 	m := volumesModel(&fakeVolumes{all: sampleVolumes()})
 	m.resize(120, 60)
 	out := menuText(openMenu(t, m))
-	for _, want := range []string{"Previous tab (Images / Volumes)", "Next tab (Images / Volumes)", "Click a tab", "Mark / unmark volume", "Delete marked volumes (or the selected one)", "Volumes", "Click a row"} {
+	for _, want := range []string{"Previous tab", "Next tab", "Click a tab", "Mark / unmark volume", "Delete marked volumes (or the selected one)", "Volumes", "Click a row"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("menu lacks %q", want)
 		}
@@ -3753,6 +3762,8 @@ func TestMenuSectionsFollowFocusAndGlobalIsLast(t *testing.T) {
 		"containers":             {"Containers", "Global"},
 		"images":                 {"Images", "Global"},
 		"volumes":                {"Volumes", "Global"},
+		"networks":               {"Networks", "Global"},
+		"details-net":            {"Details", "Global"},
 		"details-cont":           {"Details", "Global"},
 		"details-image":          {"Details", "Global"},
 		"details-vol":            {"Details", "Global"},
@@ -3785,16 +3796,16 @@ func TestMenuDetailsContentDependsOnSource(t *testing.T) {
 		}
 		return false
 	}
-	if !has(ms["details-cont"], "←") || !has(ms["details-cont"], "→") {
+	if !has(ms["details-cont"], "[") || !has(ms["details-cont"], "]") {
 		t.Error("container details must list the tab keys")
 	}
 	for _, n := range []string{"details-image", "details-vol"} {
-		if has(ms[n], "←") || has(ms[n], "→") {
+		if has(ms[n], "[") || has(ms[n], "]") {
 			t.Errorf("%s must not list tab keys", n)
 		}
 	}
-	if has(ms["details-cont"], "esc") {
-		t.Error("esc (clear selection) only shows with a selection")
+	if !has(ms["details-cont"], "esc") {
+		t.Error("esc (back to the list) shows whenever panel 3 has the focus")
 	}
 	var copied []string
 	m := copyModel(&copied)
@@ -4108,8 +4119,8 @@ func TestMenuEnterOnNextTabSwitchesViewAndChainsCommand(t *testing.T) {
 	m = goTo(t, m, "]", "Next tab")
 	next, cmd := m.Update(kt(tea.KeyEnter))
 	m = next.(model)
-	if m.menu != nil || !m.volumesView || m.focus != paneImages || cmd == nil {
-		t.Fatalf("menu=%v volumes=%v focus=%d cmd=%v", m.menu != nil, m.volumesView, m.focus, cmd != nil)
+	if m.menu != nil || !isVolumes(m) || m.focus != paneImages || cmd == nil {
+		t.Fatalf("menu=%v volumes=%v focus=%d cmd=%v", m.menu != nil, isVolumes(m), m.focus, cmd != nil)
 	}
 	m = feedVol(m, cmd)
 	if len(m.volumes) != 4 || fv.listCalls == 0 {
@@ -4134,8 +4145,8 @@ func TestMenuHasNoVRowAndListsTabRowsInTheRightContexts(t *testing.T) {
 			}
 		}
 	}
-	for name, sec := range map[string]string{"images": "Images", "volumes": "Volumes"} {
-		for _, k := range []string{"[", "]", "←/→", "click tab"} {
+	for name, sec := range map[string]string{"images": "Images", "volumes": "Volumes", "networks": "Networks"} {
+		for _, k := range []string{"[", "]", "click tab"} {
 			if !has(ms[name], sec, k) {
 				t.Errorf("%s lacks %q", name, k)
 			}
@@ -4145,7 +4156,7 @@ func TestMenuHasNoVRowAndListsTabRowsInTheRightContexts(t *testing.T) {
 		if !has(ms["details-cont"], "Details", k) {
 			t.Errorf("container details lack %q", k)
 		}
-		for _, n := range []string{"details-image", "details-vol"} {
+		for _, n := range []string{"details-image", "details-vol", "details-net"} {
 			if has(ms[n], "Details", k) {
 				t.Errorf("%s must not list %q", n, k)
 			}
@@ -4162,7 +4173,7 @@ func TestMenuHasNoVRowAndListsTabRowsInTheRightContexts(t *testing.T) {
 }
 
 func TestMenuClickTabRowIsInformational(t *testing.T) {
-	for _, sec := range []string{"Images", "Volumes"} {
+	for _, sec := range []string{"Images", "Volumes", "Networks"} {
 		found := false
 		for _, c := range commands {
 			if c.section == sec && c.keys == "click tab" {
@@ -4184,7 +4195,7 @@ func TestMenuExecuteKeepsLogStreamInSync(t *testing.T) {
 	m.containerTab = containerInfoTab
 	m = selectNamed(m, "valkey")
 	m = openMenu(t, m)
-	m = goTo(t, m, "→", "Next tab")
+	m = goTo(t, m, "[ / ]", "Prev / next")
 	next, cmd := m.Update(kt(tea.KeyEnter))
 	m = next.(model)
 	if m.containerTab != containerLogsTab || m.menu != nil {
@@ -4598,14 +4609,22 @@ func effectCases() map[string]effectCase {
 			t.Error("tab must change")
 		}
 	}
+	net := func(*testing.T) model {
+		return selectNetwork(networksModel(&fakeNetworks{all: sampleNetworks()}), "platform")
+	}
 	toVolumes := func(t *testing.T, b, a model, cmd tea.Cmd) {
-		if !a.volumesView || cmd == nil || a.focus != paneImages {
+		if !isVolumes(a) || cmd == nil || a.focus != paneImages || !a.volumeTable.Focused() {
 			t.Error("view must switch to volumes and list them")
 		}
 	}
 	toImages := func(t *testing.T, b, a model, cmd tea.Cmd) {
-		if a.volumesView || a.focus != paneImages || !a.imageTable.Focused() {
-			t.Error("must go back to images")
+		if a.pane2 != tabImages || a.focus != paneImages || !a.imageTable.Focused() || cmd != nil {
+			t.Error("must go to images")
+		}
+	}
+	toNetworks := func(t *testing.T, b, a model, cmd tea.Cmd) {
+		if a.pane2 != tabNetworks || cmd == nil || a.focus != paneImages || !a.networkTable.Focused() {
+			t.Error("view must switch to networks and list them")
 		}
 	}
 	return map[string]effectCase{
@@ -4622,8 +4641,11 @@ func effectCases() map[string]effectCase {
 		"Containers|u": {run, checkPending("starting")},
 		"Containers|s": {run, checkPending("stopping")},
 		"Containers|r": {run, checkPending("restarting")},
-		"Containers|←": {run, tabChanged},
-		"Containers|→": {run, tabChanged},
+		"Containers|[ / ]": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.containerTab == b.containerTab || a.source != paneContainers || a.focus != paneContainers {
+				t.Errorf("] from pane 1 must advance the container tab only (tab=%s focus=%d)", a.containerTab, a.focus)
+			}
+		}},
 		"Images|enter": {img, func(t *testing.T, b, a model, _ tea.Cmd) {
 			if a.source != paneImages || a.infoBox == "" {
 				t.Errorf("source=%d info=%q", a.source, a.infoBox)
@@ -4639,9 +4661,8 @@ func effectCases() map[string]effectCase {
 				t.Error("confirm must open for both dangling images")
 			}
 		}},
-		"Images|[":   {img, toVolumes},
-		"Images|]":   {img, toVolumes},
-		"Images|←/→": {img, toVolumes},
+		"Images|[": {img, toNetworks},
+		"Images|]": {img, toVolumes},
 		"Volumes|enter": {vol, func(t *testing.T, b, a model, _ tea.Cmd) {
 			if a.source != paneVolumes || !strings.Contains(a.infoBox, "scratch") {
 				t.Errorf("source=%d info=%q", a.source, a.infoBox)
@@ -4657,13 +4678,17 @@ func effectCases() map[string]effectCase {
 				t.Error("volume confirm must open")
 			}
 		}},
-		"Volumes|[":   {vol, toImages},
-		"Volumes|]":   {vol, toImages},
-		"Volumes|←/→": {vol, toImages},
-		"Details|[":   {details, tabChanged},
-		"Details|]":   {details, tabChanged},
-		"Details|←":   {details, tabChanged},
-		"Details|→":   {details, tabChanged},
+		"Volumes|[": {vol, toImages},
+		"Volumes|]": {vol, toNetworks},
+		"Networks|enter": {net, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.source != paneNetworks || !strings.Contains(a.infoBox, "Name: platform") {
+				t.Errorf("source=%d info=%q", a.source, a.infoBox)
+			}
+		}},
+		"Networks|[": {net, toVolumes},
+		"Networks|]": {net, toImages},
+		"Details|[":  {details, tabChanged},
+		"Details|]":  {details, tabChanged},
 		"Details|enter": {details, func(t *testing.T, b, a model, cmd tea.Cmd) {
 			a = settle(a, cmd) // the reload is a command
 			if a.infoBox == "before" || !strings.Contains(a.infoBox, "valkey") {
@@ -4671,16 +4696,27 @@ func effectCases() map[string]effectCase {
 			}
 		}},
 		"Details|esc": {func(t *testing.T) model {
-			var copied []string
-			m := copyModel(&copied)
-			m.appendLogs([]string{"hello world"})
+			m := run(nil)
 			m.focusPane(paneInfo)
-			x0, y0 := m.logOrigin()
-			m, _ = send(m, click(x0, y0), motion(x0+4, y0))
 			return m
 		}, func(t *testing.T, b, a model, _ tea.Cmd) {
-			if !b.logSel || a.logSel {
-				t.Errorf("selection must clear (before=%v after=%v)", b.logSel, a.logSel)
+			if a.focus != paneContainers || !a.containersTable.Focused() {
+				t.Errorf("esc must return to the containers list (focus=%d)", a.focus)
+			}
+		}},
+		"Global|1 2 3 / 0": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.focus != paneImages || !a.imageTable.Focused() {
+				t.Errorf("2 must focus panel 2 (focus=%d)", a.focus)
+			}
+		}},
+		"Global|h / ←": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.focus != paneInfo {
+				t.Errorf("h from panel 1 wraps to panel 3 (focus=%d)", a.focus)
+			}
+		}},
+		"Global|l / →": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
+			if a.focus != paneImages {
+				t.Errorf("l from panel 1 goes to panel 2 (focus=%d)", a.focus)
 			}
 		}},
 		"Global|tab": {run, func(t *testing.T, b, a model, _ tea.Cmd) {
@@ -4903,6 +4939,10 @@ func tabsModel(t *testing.T) model {
 	m.volumeTable = volumesModel(f).volumeTable
 	m.setContainers(volContainers())
 	m.setVolumes(sampleVolumes())
+	fn := &fakeNetworks{all: sampleNetworks()}
+	m.listNetworks = fn.list
+	m.networkTable = networksModel(fn).networkTable
+	m.setNetworks(sampleNetworks())
 	return m
 }
 
@@ -4927,7 +4967,7 @@ func TestPane2TopBorderShowsTabs(t *testing.T) {
 	}
 	// volumes view
 	m.focusPane(paneImages)
-	m.volumesView = true
+	m.pane2 = tabVolumes
 	m.focusPane(paneImages)
 	m.setVolumes(sampleVolumes())
 	lines = strings.Split(ansi.Strip(m.View()), "\n")
@@ -4951,7 +4991,7 @@ func TestPane2ActiveTabIsHighlightedInView(t *testing.T) {
 	if !has(m, "Images") || has(m, "Volumes") {
 		t.Error("images view: Images must be the highlighted tab")
 	}
-	m.volumesView = true
+	m.pane2 = tabVolumes
 	if has(m, "Images") || !has(m, "Volumes") {
 		t.Error("volumes view: Volumes must be the highlighted tab")
 	}
@@ -4959,10 +4999,10 @@ func TestPane2ActiveTabIsHighlightedInView(t *testing.T) {
 
 func TestViewFillsTerminalWithTabsInBothViewsAndFocusStates(t *testing.T) {
 	for _, size := range [][2]int{{40, 10}, {80, 24}, {120, 40}, {200, 60}} {
-		for _, vols := range []bool{false, true} {
+		for _, vols := range []pane2Tab{tabImages, tabVolumes, tabNetworks} {
 			for _, p := range []pane{paneContainers, paneImages, paneInfo} {
 				m := tabsModel(t)
-				m.volumesView = vols
+				m.pane2 = vols
 				m.resize(size[0], size[1])
 				m.focusPane(p)
 				out := m.View()
@@ -4998,13 +5038,13 @@ func TestClickOnPane2TabLabelsSwitchesAndFocuses(t *testing.T) {
 	m.focusPane(paneContainers)
 	_, _, topH, _ := m.layout()
 	spans := m.pane2Spans()
-	if len(spans) != 2 {
+	if len(spans) != 3 {
 		t.Fatalf("spans = %+v", spans)
 	}
 	next, cmd := m.Update(click(spans[1].start+1, topH))
 	m = next.(model)
-	if !m.volumesView || m.focus != paneImages || !m.volumeTable.Focused() || cmd == nil {
-		t.Fatalf("click Volumes: volumes=%v focus=%d cmd=%v", m.volumesView, m.focus, cmd != nil)
+	if !isVolumes(m) || m.focus != paneImages || !m.volumeTable.Focused() || cmd == nil {
+		t.Fatalf("click Volumes: volumes=%v focus=%d cmd=%v", isVolumes(m), m.focus, cmd != nil)
 	}
 	if fv.listCalls != 0 {
 		t.Error("listing must be a command")
@@ -5017,23 +5057,23 @@ func TestClickOnPane2TabLabelsSwitchesAndFocuses(t *testing.T) {
 	m.focusPane(paneInfo)
 	next, cmd = m.Update(click(spans[0].start, topH))
 	m = next.(model)
-	if m.volumesView || m.focus != paneImages || !m.imageTable.Focused() || cmd != nil {
-		t.Errorf("click Images: volumes=%v focus=%d", m.volumesView, m.focus)
+	if isVolumes(m) || m.focus != paneImages || !m.imageTable.Focused() || cmd != nil {
+		t.Errorf("click Images: volumes=%v focus=%d", isVolumes(m), m.focus)
 	}
 	// clicking the active tab keeps the view, only focuses
 	m.focusPane(paneContainers)
 	next, cmd = m.Update(click(spans[0].start, topH))
 	m = next.(model)
-	if m.volumesView || m.focus != paneImages || cmd != nil {
-		t.Errorf("click active tab: volumes=%v focus=%d", m.volumesView, m.focus)
+	if isVolumes(m) || m.focus != paneImages || cmd != nil {
+		t.Errorf("click active tab: volumes=%v focus=%d", isVolumes(m), m.focus)
 	}
 	// rest of the border (corner, separator, past the labels): focus only
-	for _, x := range []int{0, 1, spans[0].end, spans[1].end, 20} {
+	for _, x := range []int{0, 1, spans[0].end, spans[1].end, spans[2].end, 28} {
 		m.focusPane(paneContainers)
 		next, cmd = m.Update(click(x, topH))
 		got := next.(model)
-		if got.volumesView || got.focus != paneImages || cmd != nil || got.source != m.source {
-			t.Errorf("click x=%d on the border: volumes=%v focus=%d", x, got.volumesView, got.focus)
+		if isVolumes(got) || got.focus != paneImages || cmd != nil || got.source != m.source {
+			t.Errorf("click x=%d on the border: volumes=%v focus=%d", x, isVolumes(got), got.focus)
 		}
 	}
 	// the border of pane 3 and pane 1 never switch anything
@@ -5041,7 +5081,7 @@ func TestClickOnPane2TabLabelsSwitchesAndFocuses(t *testing.T) {
 	for _, c := range []tea.MouseMsg{click(leftW+spans[1].start, topH), click(leftW+3, 0), click(spans[1].start, 0)} {
 		m.focusPane(paneImages)
 		next, _ = m.Update(c)
-		if next.(model).volumesView {
+		if isVolumes(next.(model)) {
 			t.Errorf("click %+v switched the view", c)
 		}
 	}
@@ -5057,20 +5097,20 @@ func TestTabClicksAreBlockedByMenuAndModals(t *testing.T) {
 	c := m
 	c.confirm = &confirmState{refs: []string{sampleImages()[1].Reference}}
 	next, cmd := c.Update(click(x, topH))
-	if got := next.(model); got.volumesView || got.focus != paneContainers || cmd != nil {
+	if got := next.(model); isVolumes(got) || got.focus != paneContainers || cmd != nil {
 		t.Error("confirm modal must ignore the click")
 	}
 	v := m
 	v.volConfirm = &volConfirmState{}
 	next, cmd = v.Update(click(x, topH))
-	if got := next.(model); got.volumesView || got.focus != paneContainers || cmd != nil {
+	if got := next.(model); isVolumes(got) || got.focus != paneContainers || cmd != nil {
 		t.Error("volume modal must ignore the click")
 	}
 	// menu: the click goes to the menu, never to the panel underneath
 	o := openMenu(t, m)
 	next, cmd = o.Update(click(x, topH))
-	if got := next.(model); got.volumesView || got.focus != paneContainers || cmd != nil {
-		t.Errorf("menu: volumes=%v focus=%d cmd=%v", got.volumesView, got.focus, cmd != nil)
+	if got := next.(model); isVolumes(got) || got.focus != paneContainers || cmd != nil {
+		t.Errorf("menu: volumes=%v focus=%d cmd=%v", isVolumes(got), got.focus, cmd != nil)
 	}
 }
 
@@ -5092,7 +5132,7 @@ func TestFirstDataRowOfEachViewKeepsItsClickY(t *testing.T) {
 	if selectedRef(got) != sampleImages()[0].Reference || got.source != paneImages || got.imageTable.Cursor() != 0 {
 		t.Errorf("image click: sel=%q source=%d", selectedRef(got), got.source)
 	}
-	m.volumesView = true
+	m.pane2 = tabVolumes
 	m.focusPane(paneImages)
 	if got := leftLine(m, y); !strings.Contains(got, "pgdata") {
 		t.Fatalf("first volume row not at y=%d: %q", y, got)
@@ -5539,12 +5579,12 @@ func TestConfigTabKeysCycleFourTabsFromEveryPane(t *testing.T) {
 	f := &fakeDetails{}
 	m := primed(t, f, containerInfoTab)
 	var seen []string
-	for i := 0; i < 4; i++ { // pane 1: right
-		m, _ = upd(m, tea.KeyMsg{Type: tea.KeyRight})
+	for i := 0; i < 4; i++ { // pane 1: ]
+		m, _ = upd(m, key("]"))
 		seen = append(seen, m.containerTab)
 	}
 	if strings.Join(seen, ",") != "Logs,Stats,Config,Info" {
-		t.Errorf("right from pane 1: %v", seen)
+		t.Errorf("] from pane 1: %v", seen)
 	}
 	m.focusPane(paneInfo)
 	seen = nil
@@ -5555,10 +5595,10 @@ func TestConfigTabKeysCycleFourTabsFromEveryPane(t *testing.T) {
 	if strings.Join(seen, ",") != "Config,Stats,Logs,Info,Logs" {
 		t.Errorf("brackets in pane 3: %v", seen)
 	}
-	m, _ = upd(m, tea.KeyMsg{Type: tea.KeyLeft})
-	m, _ = upd(m, tea.KeyMsg{Type: tea.KeyLeft})
+	m, _ = upd(m, key("["))
+	m, _ = upd(m, key("["))
 	if m.containerTab != containerConfigTab {
-		t.Errorf("left twice from Logs = %s", m.containerTab)
+		t.Errorf("[ twice from Logs = %s", m.containerTab)
 	}
 }
 
@@ -5971,10 +6011,1164 @@ func TestMenuEnterOnPreviousTabReachesConfigAndLoadsIt(t *testing.T) {
 	m := primed(t, f, containerInfoTab)
 	m.focusPane(paneInfo)
 	m = openMenu(t, m)
-	m = goTo(t, m, "←", "Previous tab")
+	m = goTo(t, m, "[", "Previous tab")
 	next, cmd := m.Update(kt(tea.KeyEnter))
 	m = settle(next.(model), cmd)
 	if m.containerTab != containerConfigTab || m.menu != nil || len(f.cfgCalls()) != 1 {
 		t.Errorf("tab=%s menu=%v calls=%v", m.containerTab, m.menu != nil, f.cfgCalls())
+	}
+}
+
+// --- networks (pane 2, third tab) ---
+
+// fakeNetworks replaces the network CLI: nothing here ever runs the real one.
+type fakeNetworks struct {
+	mu        sync.Mutex
+	all       []network.Network
+	listCalls int
+	listErr   error
+}
+
+func (f *fakeNetworks) list() ([]network.Network, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listCalls++
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return append([]network.Network(nil), f.all...), nil
+}
+
+func (f *fakeNetworks) calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.listCalls
+}
+
+const longNetName = "web-platform-shared-cores_platform_network"
+
+func sampleNetworks() []network.Network {
+	mk := func(name, subnet string) network.Network {
+		return network.Network{Name: name, Mode: "nat", Plugin: "container-network-vmnet", Created: "2026-12-05T19:37:37Z",
+			IPv4Subnet: subnet, IPv4Gateway: strings.TrimSuffix(subnet, "0/24") + "1", IPv6Subnet: "fd00:aaaa:bbbb:cccc::/64"}
+	}
+	def := mk("default", "192.168.64.0/24")
+	def.Labels = map[string]string{builtinRoleLabel: "builtin"}
+	return []network.Network{def, mk("platform", "192.168.65.0/24"), mk("platform_network", "192.168.67.0/24"), mk(longNetName, "192.168.66.0/24")}
+}
+
+// netContainers: default is used by a running and a stopped container,
+// platform_network by one, the long one by one; platform by nobody.
+func netContainers() []container.Container {
+	return []container.Container{
+		{ID: "buildkit", Name: "buildkit", State: "running", Image: "b", Networks: []string{"default"}},
+		{ID: "front", Name: "front", State: "stopped", Image: "f", Networks: []string{"default"}},
+		{ID: "api", Name: "api", State: "running", Image: "a", Networks: []string{"platform_network"}},
+		{ID: "valkey", Name: "valkey", State: "running", Image: "v", Networks: []string{longNetName}},
+		{ID: "lonely", Name: "lonely", State: "running", Image: "l"},
+	}
+}
+
+// networksModel is a model with the networks tab open and loaded.
+func networksModel(f *fakeNetworks) model {
+	m := newTestModel()
+	cols := []table.Column{{Title: "Networks", Width: 10}, {Title: "", Width: 15}}
+	m.networkTable = table.New(table.WithColumns(cols))
+	m.resize(120, 40)
+	m.getContainer = fakeContainerDetails
+	m.listNetworks = f.list
+	m.setContainers(netContainers())
+	m.setImages(nil)
+	m.focusPane(paneImages)
+	m.switchPane2Tab(int(tabNetworks))
+	return feedNet(m, listNetworksCmd(m.netGen, f.list))
+}
+
+// feedNet runs a command and hands the network messages back to the model.
+func feedNet(m model, cmd tea.Cmd) model {
+	for _, msg := range runCmd(cmd, time.Second) {
+		if _, ok := msg.(networksListMsg); ok {
+			next, _ := m.Update(msg)
+			m = next.(model)
+		}
+	}
+	return m
+}
+
+func netRows(m model) []string {
+	var out []string
+	for _, r := range m.networkTable.Rows() {
+		out = append(out, r[0]+"|"+r[1])
+	}
+	return out
+}
+
+func netCursorName(m model) string {
+	if n, ok := m.selectedNetwork(); ok {
+		return n.Name
+	}
+	return ""
+}
+
+func selectNetwork(m model, name string) model {
+	for i, n := range m.networks {
+		if n.Name == name {
+			m.networkTable.SetCursor(i)
+		}
+	}
+	return m
+}
+
+// bothModel has volumes and networks fakes and starts on the given tab.
+func bothModel(start pane2Tab) (model, *fakeVolumes, *fakeNetworks) {
+	fv := &fakeVolumes{all: sampleVolumes()}
+	fn := &fakeNetworks{all: sampleNetworks()}
+	m := networksModel(fn)
+	m.listVolumes = fv.list
+	m.volumeTable = volumesModel(fv).volumeTable
+	m.setContainers(netContainers())
+	m.setVolumes(sampleVolumes())
+	fv.listCalls, fn.listCalls = 0, 0
+	m.pane2 = start
+	m.focusPane(paneImages)
+	return m, fv, fn
+}
+
+func TestNetworkUsersIsPureSortedAndAnyState(t *testing.T) {
+	cs := []container.Container{
+		{ID: "z", State: "running", Networks: []string{"n"}},
+		{ID: "a", State: "stopped", Networks: []string{"x", "n"}},
+		{ID: "m", State: "running", Networks: []string{"w"}},
+		{ID: "none", State: "running"},
+	}
+	before := fmt.Sprint(cs)
+	if got := strings.Join(networkUsers(cs, "n"), ","); got != "a,z" {
+		t.Errorf("users of n = %q", got)
+	}
+	if got := networkUsers(cs, "nobody"); len(got) != 0 {
+		t.Errorf("users of nobody = %v", got)
+	}
+	if got := networkUsers(nil, "n"); len(got) != 0 {
+		t.Errorf("no containers: %v", got)
+	}
+	if fmt.Sprint(cs) != before {
+		t.Error("networkUsers must not reorder its input")
+	}
+}
+
+func TestPane2TabsCycleThroughThreeTabsFromEveryStart(t *testing.T) {
+	order := []pane2Tab{tabImages, tabVolumes, tabNetworks}
+	for i, start := range order {
+		for _, tc := range []struct {
+			name string
+			msg  tea.Msg
+			want pane2Tab
+		}{
+			{"]", key("]"), order[(i+1)%3]},
+			{"[", key("["), order[(i+2)%3]},
+		} {
+			m, _, _ := bothModel(start)
+			got, _ := press(t, m, tc.msg)
+			if got.pane2 != tc.want || got.focus != paneImages {
+				t.Errorf("%s from %v: pane2=%v focus=%d, want %v", tc.name, start, got.pane2, got.focus, tc.want)
+			}
+		}
+	}
+	// ] three times is a full turn: Images -> Volumes -> Networks -> Images
+	m, _, _ := bothModel(tabImages)
+	var seq []pane2Tab
+	for i := 0; i < 3; i++ {
+		m, _ = press(t, m, key("]"))
+		seq = append(seq, m.pane2)
+	}
+	if !reflect.DeepEqual(seq, []pane2Tab{tabVolumes, tabNetworks, tabImages}) {
+		t.Errorf("sequence = %v", seq)
+	}
+	// and [ goes the other way round
+	seq = nil
+	for i := 0; i < 3; i++ {
+		m, _ = press(t, m, key("["))
+		seq = append(seq, m.pane2)
+	}
+	if !reflect.DeepEqual(seq, []pane2Tab{tabNetworks, tabVolumes, tabImages}) {
+		t.Errorf("reverse sequence = %v", seq)
+	}
+}
+
+func TestPane2TabKeysFollowTheFocusedTableAndOnlyPane2(t *testing.T) {
+	m, _, _ := bothModel(tabVolumes)
+	m, _ = press(t, m, key("]"))
+	if m.pane2 != tabNetworks || !m.networkTable.Focused() || m.volumeTable.Focused() || m.imageTable.Focused() {
+		t.Errorf("networks must own the keyboard: %v", m.pane2)
+	}
+	m, _ = press(t, m, key("]"))
+	if m.pane2 != tabImages || !m.imageTable.Focused() || m.networkTable.Focused() {
+		t.Errorf("images must own the keyboard: %v", m.pane2)
+	}
+	// with the focus elsewhere pane 2 does not move
+	for _, start := range []pane2Tab{tabImages, tabVolumes, tabNetworks} {
+		for _, k := range []string{"[", "]"} {
+			m, fv, fn := bothModel(start)
+			m.focusPane(paneContainers)
+			got, cmd := press(t, m, key(k))
+			if got.pane2 != start || cmd != nil || got.focus != paneContainers || fv.listCalls+fn.listCalls != 0 {
+				t.Errorf("%s from %v with focus on pane 1 changed pane 2", k, start)
+			}
+		}
+	}
+	// pane 3 showing a container: [ ] still cycle the container tabs
+	d := runningModel()
+	d.getContainer = fakeContainerDetails
+	d.pane2 = tabNetworks
+	d.focusPane(paneInfo)
+	got, _ := press(t, d, key("]"))
+	if got.containerTab != containerLogsTab || got.pane2 != tabNetworks {
+		t.Errorf("tab=%s pane2=%v", got.containerTab, got.pane2)
+	}
+	got.stopLogs()
+}
+
+func TestSwitchingToTabsRunsTheirLazyLoadOncePerSwitch(t *testing.T) {
+	m, fv, fn := bothModel(tabImages)
+	m, cmd := press(t, m, key("]")) // volumes
+	if cmd == nil || fv.listCalls != 0 {
+		t.Fatalf("volumes load must be a command: cmd=%v calls=%d", cmd != nil, fv.listCalls)
+	}
+	m = feedVol(m, cmd)
+	m, cmd = press(t, m, key("]")) // networks
+	if cmd == nil || fn.calls() != 0 {
+		t.Fatalf("networks load must be a command: cmd=%v calls=%d", cmd != nil, fn.calls())
+	}
+	m = feedNet(m, cmd)
+	if fv.listCalls != 1 || fn.calls() != 1 {
+		t.Errorf("after the first turn: volumes=%d networks=%d", fv.listCalls, fn.calls())
+	}
+	m, cmd = press(t, m, key("]")) // images: nothing to load
+	if cmd != nil || fv.listCalls != 1 || fn.calls() != 1 {
+		t.Errorf("images must not load anything: cmd=%v volumes=%d networks=%d", cmd != nil, fv.listCalls, fn.calls())
+	}
+	m, cmd = press(t, m, key("[")) // networks again
+	m = feedNet(m, cmd)
+	m, cmd = press(t, m, key("[")) // volumes again, coming from networks
+	m = feedVol(m, cmd)
+	if fv.listCalls != 2 || fn.calls() != 2 {
+		t.Errorf("after coming back: volumes=%d networks=%d", fv.listCalls, fn.calls())
+	}
+	// switching to the tab already shown loads nothing
+	if cmd := m.switchPane2Tab(int(tabVolumes)); cmd != nil {
+		t.Error("the active tab must not reload")
+	}
+}
+
+func TestNetworksTabLoadingErrorEmptyAndStaleStates(t *testing.T) {
+	// loading text until the answer arrives
+	fn := &fakeNetworks{all: sampleNetworks()}
+	m, _, _ := bothModel(tabVolumes)
+	m.listNetworks = fn.list
+	m.setNetworks(nil) // nothing known yet: the loading row shows
+	m, cmd := press(t, m, key("]"))
+	if got := netRows(m); len(got) != 1 || !strings.HasPrefix(got[0], "Loading networks...") {
+		t.Errorf("while loading: %v", got)
+	}
+	m = feedNet(m, cmd)
+	if len(m.networks) != 4 || len(m.networkTable.Rows()) != 4 {
+		t.Errorf("loaded: %d networks, %d rows", len(m.networks), len(m.networkTable.Rows()))
+	}
+
+	// error: info box and a short row
+	fe := &fakeNetworks{listErr: errors.New("boom")}
+	e, _, _ := bothModel(tabVolumes)
+	e.listNetworks = fe.list
+	e.setNetworks(nil)
+	e, cmd = press(t, e, key("]"))
+	e = feedNet(e, cmd)
+	if !strings.Contains(e.infoBox, "Error listing networks: boom") || e.source != paneNetworks {
+		t.Errorf("info = %q source=%d", e.infoBox, e.source)
+	}
+	if got := netRows(e); len(got) != 1 || !strings.HasPrefix(got[0], "Could not list networks") {
+		t.Errorf("error rows: %v", got)
+	}
+
+	// empty list: dimmed message row, no crash on enter
+	f0 := &fakeNetworks{}
+	z, _, _ := bothModel(tabVolumes)
+	z.listNetworks = f0.list
+	z, cmd = press(t, z, key("]"))
+	z = feedNet(z, cmd)
+	if got := netRows(z); len(got) != 1 || !strings.HasPrefix(got[0], "No networks") {
+		t.Errorf("empty rows: %v", got)
+	}
+	z, _ = press(t, z, kt(tea.KeyEnter))
+	if z.infoBox != "No network selected" || z.source != paneNetworks {
+		t.Errorf("enter on empty: %q source=%d", z.infoBox, z.source)
+	}
+
+	// a stale answer (older generation) is ignored
+	s, _, _ := bothModel(tabNetworks)
+	before := netRows(s)
+	next, _ := s.Update(networksListMsg{gen: s.netGen - 1, networks: []network.Network{{Name: "stale"}}})
+	if got := next.(model); !reflect.DeepEqual(netRows(got), before) || len(got.networks) != 4 {
+		t.Errorf("stale answer applied: %v", netRows(got))
+	}
+	next, _ = s.Update(networksListMsg{gen: s.netGen - 1, err: errors.New("late")})
+	if got := next.(model); got.netErr != "" || got.infoBox != s.infoBox {
+		t.Error("stale error applied")
+	}
+	// a nil injected function is an error, never a call
+	n, _, _ := bothModel(tabVolumes)
+	n.listNetworks = nil
+	n, cmd = press(t, n, key("]"))
+	n = feedNet(n, cmd)
+	if !strings.Contains(n.infoBox, "Error listing networks") {
+		t.Errorf("nil list: %q", n.infoBox)
+	}
+}
+
+func TestNetworkRowsShowUseAndSubnetFromLiveContainers(t *testing.T) {
+	f := &fakeNetworks{all: sampleNetworks()}
+	m := networksModel(f)
+	want := []string{
+		"● default|192.168.64.0/24",
+		"○ platform|192.168.65.0/24",
+		"● platform_network|192.168.67.0/24",
+		"● " + longNetName + "|192.168.66.0/24",
+	}
+	if got := netRows(m); !reflect.DeepEqual(got, want) {
+		t.Fatalf("rows = %q\nwant %q", got, want)
+	}
+	// the cursor stays while the containers change, without reloading the list
+	m = selectNetwork(m, "platform_network")
+	calls := f.calls()
+	m.setContainers(append(netContainers()[:2:2], container.Container{ID: "n", State: "running", Networks: []string{"platform"}}))
+	want = []string{
+		"● default|192.168.64.0/24",
+		"● platform|192.168.65.0/24",
+		"○ platform_network|192.168.67.0/24",
+		"○ " + longNetName + "|192.168.66.0/24",
+	}
+	if got := netRows(m); !reflect.DeepEqual(got, want) {
+		t.Errorf("after the containers changed: %q", got)
+	}
+	if netCursorName(m) != "platform_network" || f.calls() != calls {
+		t.Errorf("cursor=%q calls=%d", netCursorName(m), f.calls())
+	}
+	// a container that stops stays a user (stopped containers count)
+	cs := netContainers()
+	cs[0].State = "stopped"
+	m.setContainers(cs)
+	if got := netRows(m)[0]; got != "● default|192.168.64.0/24" {
+		t.Errorf("default after stop = %q", got)
+	}
+}
+
+func TestNetworkHeaderCountsUnused(t *testing.T) {
+	m := networksModel(&fakeNetworks{all: sampleNetworks()})
+	if got := m.networkTable.Columns()[0].Title; got != "Name · 1 unused" {
+		t.Errorf("title = %q", got)
+	}
+	cs := netContainers()
+	cs = append(cs, container.Container{ID: "g", State: "running", Networks: []string{"platform"}})
+	m.setContainers(cs)
+	if got := m.networkTable.Columns()[0].Title; got != "Name" {
+		t.Errorf("all in use: title = %q", got)
+	}
+	m.setContainers(nil)
+	if got := m.networkTable.Columns()[0].Title; got != "Name · 4 unused" {
+		t.Errorf("none in use: title = %q", got)
+	}
+}
+
+func TestNetworkColumnsKeepTheNameAtAnyWidth(t *testing.T) {
+	for inner := 2; inner <= 200; inner++ {
+		cols := networkColumns([]table.Column{{Title: "Name", Width: 1}, {Title: "", Width: 1}}, inner)
+		if cols[0].Width < 1 || cols[1].Width < 1 {
+			t.Fatalf("inner=%d: widths %d %d", inner, cols[0].Width, cols[1].Width)
+		}
+		if inner >= 28 {
+			if cols[0].Width+cols[1].Width+4 != inner || cols[0].Width < 12 {
+				t.Fatalf("inner=%d: widths %d %d", inner, cols[0].Width, cols[1].Width)
+			}
+		}
+		if inner >= 40 && cols[1].Width != 15 {
+			t.Errorf("inner=%d: the subnet must show in full, got %d", inner, cols[1].Width)
+		}
+	}
+}
+
+func TestNetworksViewTruncatesLongNamesAndShowsMarkers(t *testing.T) {
+	m, _, _ := bothModel(tabNetworks)
+	for _, size := range [][2]int{{40, 10}, {80, 24}, {120, 40}, {200, 60}} {
+		m.resize(size[0], size[1])
+		out := m.View()
+		if w, h := lipgloss.Width(out), lipgloss.Height(out); w != size[0] || h != size[1] {
+			t.Errorf("%v: %dx%d", size, w, h)
+		}
+	}
+	m.resize(80, 24)
+	_, _, topH, _ := m.layout()
+	var all []string
+	for y := topH; y < m.height; y++ {
+		all = append(all, leftLine(m, y))
+	}
+	text := strings.Join(all, "\n")
+	for _, want := range []string{"┏━Images━Volumes━Networks", "Name · 1", "● default", "○ platform", "192.168.64.0", "192.168.67.0", "…"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("left column lacks %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, longNetName) {
+		t.Error("the long name must be cut with an ellipsis")
+	}
+	// wide enough: header and subnets in full
+	m.resize(200, 60)
+	_, _, topH, _ = m.layout()
+	wide := leftLine(m, topH+1) + leftLine(m, topH+2) + leftLine(m, topH+3)
+	if !strings.Contains(wide, "Name · 1 unused") || !strings.Contains(wide, "192.168.64.0/24") {
+		t.Errorf("wide left column: %q", wide)
+	}
+}
+
+func TestBorderTabsLineSpansMatchTheRenderedLineWithThreeLabels(t *testing.T) {
+	tabs := []string{"Images", "Volumes", "Networks"}
+	for w := 1; w <= 80; w++ {
+		for active := 0; active < 3; active++ {
+			line := ansi.Strip(borderTabsLine(w, tabs, active, true))
+			if lipgloss.Width(line) != w {
+				t.Fatalf("w=%d active=%d: width %d", w, active, lipgloss.Width(line))
+			}
+			for _, sp := range borderTabSpans(w, tabs, active) {
+				got := ansi.Truncate(ansi.TruncateLeft(line, sp.start, ""), sp.end-sp.start, "")
+				if got != sp.text || sp.end > w-1 || sp.start < 1 {
+					t.Fatalf("w=%d active=%d: span %+v draws %q in %q", w, active, sp, got, line)
+				}
+			}
+		}
+	}
+	if got := ansi.Strip(borderTabsLine(30, tabs, 2, true)); got != "┏━Images━Volumes━Networks━━━━┓" {
+		t.Errorf("30 wide = %q", got)
+	}
+	// the narrowest real left column fits the three labels in full
+	if got := len(borderTabSpans(30, tabs, 0)); got != 3 {
+		t.Errorf("spans at the minimum left width = %d", got)
+	}
+}
+
+func TestEachOfTheThreeTabsIsHighlightedWhenActive(t *testing.T) {
+	withANSI256(t)
+	tabs := []string{"Images", "Volumes", "Networks"}
+	for active := range tabs {
+		line := borderTabsLine(40, tabs, active, true)
+		for i, label := range tabs {
+			at := strings.Index(line, label)
+			if at < 0 {
+				t.Fatalf("%s not drawn", label)
+			}
+			styled := strings.Contains(line[strings.LastIndex(line[:at], "\x1b["):at], "48;5;57")
+			if styled != (i == active) {
+				t.Errorf("active=%d label=%s highlighted=%v", active, label, styled)
+			}
+		}
+	}
+}
+
+func TestClickOnEachOfTheThreeLabelsSwitchesAndFocusesPane2(t *testing.T) {
+	for target := range pane2Tabs {
+		m, fv, fn := bothModel(tabImages)
+		m.focusPane(paneContainers)
+		_, _, topH, _ := m.layout()
+		sp := m.pane2Spans()
+		if len(sp) != 3 {
+			t.Fatalf("spans = %+v", sp)
+		}
+		got, cmd := press(t, m, click(sp[target].start+1, topH))
+		if got.pane2 != pane2Tab(target) || got.focus != paneImages {
+			t.Errorf("click %s: pane2=%v focus=%d", pane2Tabs[target], got.pane2, got.focus)
+		}
+		if (target != 0) != (cmd != nil) {
+			t.Errorf("click %s: cmd=%v", pane2Tabs[target], cmd != nil)
+		}
+		switch target {
+		case 1:
+			got = feedVol(got, cmd)
+		case 2:
+			got = feedNet(got, cmd)
+		}
+		wantV, wantN := 0, 0
+		if target == 1 {
+			wantV = 1
+		}
+		if target == 2 {
+			wantN = 1
+		}
+		if fv.listCalls != wantV || fn.calls() != wantN {
+			t.Errorf("click %s: volumes=%d networks=%d", pane2Tabs[target], fv.listCalls, fn.calls())
+		}
+	}
+	// the rest of the border only focuses
+	m, _, _ := bothModel(tabNetworks)
+	_, _, topH, _ := m.layout()
+	sp := m.pane2Spans()
+	for _, x := range []int{0, 1, sp[0].end, sp[1].end, sp[2].end, 28} {
+		m.focusPane(paneContainers)
+		got, cmd := press(t, m, click(x, topH))
+		if got.pane2 != tabNetworks || got.focus != paneImages || cmd != nil {
+			t.Errorf("click x=%d: pane2=%v focus=%d cmd=%v", x, got.pane2, got.focus, cmd != nil)
+		}
+	}
+	// modals and the menu block the click
+	m, _, _ = bothModel(tabImages)
+	m.focusPane(paneContainers)
+	x := m.pane2Spans()[2].start
+	c := m
+	c.confirm = &confirmState{refs: []string{"x"}}
+	v := m
+	v.volConfirm = &volConfirmState{}
+	for name, blocked := range map[string]model{"confirm": c, "volume confirm": v, "menu": openMenu(t, m)} {
+		got, cmd := press(t, blocked, click(x, topH))
+		if got.pane2 != tabImages || got.focus != paneContainers || cmd != nil {
+			t.Errorf("%s: pane2=%v focus=%d", name, got.pane2, got.focus)
+		}
+	}
+}
+
+func TestEachTabKeepsItsCursorAndVolumeMarksSurviveNetworks(t *testing.T) {
+	m, fv, fn := bothModel(tabVolumes)
+	m = selectVolume(m, "scratch")
+	m, _ = press(t, m, spaceKey())
+	m, cmd := press(t, m, key("]")) // networks
+	m = feedNet(m, cmd)
+	m = selectNetwork(m, "platform_network")
+	m, cmd = press(t, m, key("[")) // volumes, coming from networks
+	m = feedVol(m, cmd)
+	if volCursorName(m) != "scratch" || !m.marked["scratch"] || len(m.marked) != 1 {
+		t.Errorf("volumes: cursor=%q marks=%v", volCursorName(m), m.marked)
+	}
+	m, cmd = press(t, m, key("]"))
+	m = feedNet(m, cmd)
+	if netCursorName(m) != "platform_network" {
+		t.Errorf("networks cursor = %q", netCursorName(m))
+	}
+	if fv.listCalls != 1 || fn.calls() != 2 {
+		t.Errorf("volumes=%d networks=%d", fv.listCalls, fn.calls())
+	}
+}
+
+func TestFirstNetworkRowIsClickableAtTheSameYAsTheOtherTabs(t *testing.T) {
+	m := tabsModel(t)
+	st := table.DefaultStyles()
+	st.Header = st.Header.BorderStyle(lipgloss.NormalBorder()).BorderBottom(true)
+	m.imageTable.SetStyles(st)
+	m.volumeTable.SetStyles(st)
+	m.networkTable.SetStyles(st)
+	_, _, topH, _ := m.layout()
+	y := topH + 3
+	m.pane2 = tabNetworks
+	m.focusPane(paneImages)
+	if got := leftLine(m, y); !strings.Contains(got, "default") {
+		t.Fatalf("first network row not at y=%d: %q", y, got)
+	}
+	got, cmd := press(t, m, click(5, y+1))
+	if netCursorName(got) != "platform" || got.source != paneNetworks || cmd != nil || !strings.Contains(got.infoBox, "Name: platform") {
+		t.Errorf("click: sel=%q source=%d info=%q", netCursorName(got), got.source, got.infoBox)
+	}
+	// the header, the title border and the empty space only focus
+	for _, yy := range []int{topH, topH + 1, topH + 2, m.height - 1} {
+		g, _ := press(t, m, click(5, yy))
+		if g.source == paneNetworks && g.infoBox != m.infoBox {
+			t.Errorf("click at y=%d opened details", yy)
+		}
+	}
+}
+
+func TestNetworkDetailsText(t *testing.T) {
+	nets := sampleNetworks()
+	cs := netContainers()
+	def := networkDetails(nets[0], cs)
+	for _, want := range []string{"Name: default", "Role: builtin", "Status: In use by: buildkit (running), front (stopped)", "Mode: nat",
+		"IPv4 subnet: 192.168.64.0/24", "IPv4 gateway: 192.168.64.1", "IPv6 subnet: fd00:aaaa:bbbb:cccc::/64", "Plugin: container-network-vmnet", "Created: ", "Labels:", "  " + builtinRoleLabel + "=builtin"} {
+		if !strings.Contains(def, want) {
+			t.Errorf("default lacks %q:\n%s", want, def)
+		}
+	}
+	if strings.Contains(def, "Options:") {
+		t.Error("no options, no Options line")
+	}
+	un := networkDetails(nets[1], cs)
+	if !strings.Contains(un, "Status: Unused") || strings.Contains(un, "builtin") || strings.Contains(un, "Labels:") {
+		t.Errorf("unused:\n%s", un)
+	}
+	// missing fields are omitted, never printed empty
+	min := networkDetails(network.Network{Name: "bare"}, nil)
+	if min != "Name: bare\nStatus: Unused" {
+		t.Errorf("bare = %q", min)
+	}
+	opts := networkDetails(network.Network{Name: "o", Options: map[string]string{"mtu": "1280", "a": "1"}}, nil)
+	if !strings.Contains(opts, "Options:\n  a=1\n  mtu=1280") {
+		t.Errorf("options:\n%s", opts)
+	}
+	for _, line := range strings.Split(def+un+opts, "\n") {
+		if strings.HasSuffix(line, ": ") || strings.HasSuffix(line, ":") && !strings.HasPrefix(line, "Labels") && !strings.HasPrefix(line, "Options") {
+			t.Errorf("empty value printed: %q", line)
+		}
+	}
+}
+
+func TestEnterOnNetworkShowsDetailsAndNeverStartsContainerLoads(t *testing.T) {
+	f := &fakeNetworks{all: sampleNetworks()}
+	m := networksModel(f)
+	calls := 0
+	m.getContainer = func(id string) (container.ContainerDetails, error) { calls++; return container.ContainerDetails{}, nil }
+	m.getConfig = func(id string) (string, error) { calls++; return "", nil }
+	m = selectNetwork(m, "default")
+	next, cmd := m.Update(kt(tea.KeyEnter))
+	m = next.(model)
+	if m.source != paneNetworks || m.focus != paneImages || !strings.Contains(m.infoBox, "In use by: buildkit (running), front (stopped)") {
+		t.Fatalf("source=%d focus=%d info=%q", m.source, m.focus, m.infoBox)
+	}
+	for _, msg := range runCmd(cmd, 100*time.Millisecond) {
+		next, _ := m.Update(msg)
+		m = next.(model)
+	}
+	m.focusPane(paneInfo)
+	next, cmd = m.Update(key("x"))
+	m = next.(model)
+	runCmd(cmd, 100*time.Millisecond)
+	if calls != 0 || m.detailsKey != (detailsKey{}) || !strings.Contains(m.infoBox, "Name: default") {
+		t.Errorf("container loads=%d key=%+v info=%q", calls, m.detailsKey, m.infoBox)
+	}
+	// the details do not follow later changes (known limit): loaded on enter
+	shown := m.infoBox
+	m.setContainers(nil)
+	if m.infoBox != shown {
+		t.Error("details must not change by themselves")
+	}
+}
+
+func TestMutatingKeysDoNothingOnTheNetworksTab(t *testing.T) {
+	fi := &fakeImages{all: sampleImages()}
+	fv := &fakeVolumes{all: sampleVolumes()}
+	m, _, _ := bothModel(tabNetworks)
+	m.deleteImage, m.deleteVolumes = fi.del, fv.del
+	m.listImages = fi.list
+	m = selectNetwork(m, "platform")
+	snapshot := ansi.Strip(m.View())
+	for _, k := range []tea.Msg{key("d"), key("p"), spaceKey(), tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}, key("u"), key("s"), key("r"), key("v")} {
+		got, cmd := press(t, m, k)
+		if cmd != nil || got.confirm != nil || got.volConfirm != nil || got.deleting || len(got.marked) != 0 ||
+			got.pane2 != tabNetworks || netCursorName(got) != "platform" || got.focus != paneImages ||
+			got.infoBox != m.infoBox || got.source != m.source || len(got.pending) != 0 || ansi.Strip(got.View()) != snapshot {
+			t.Errorf("key %v changed something on the networks tab", k)
+		}
+	}
+	if len(fi.deletedRefs()) != 0 || len(fv.calls()) != 0 {
+		t.Errorf("a delete ran: images=%v volumes=%v", fi.deletedRefs(), fv.calls())
+	}
+}
+
+func TestMenuNetworksSectionHasOnlyReadOnlyRows(t *testing.T) {
+	m := menuModels(t)["networks"]
+	m.resize(120, 60)
+	var keys []string
+	for _, it := range buildMenuItems(m, "") {
+		if !it.header && it.cmd.section == "Networks" {
+			keys = append(keys, it.cmd.keys+"="+it.cmd.desc)
+		}
+	}
+	want := []string{"enter=Load details of the selection", "[=Previous tab", "]=Next tab", "click tab=Click a tab to switch", "↑/↓=Move selection", "click=Click a row to select it and load its details"}
+	if !reflect.DeepEqual(keys, want) {
+		t.Errorf("networks rows = %q", keys)
+	}
+	out := menuText(openMenu(t, m))
+	for _, bad := range []string{"Mark", "Delete", "Collapse", "Images / Volumes"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("networks menu shows %q", bad)
+		}
+	}
+	for _, c := range commands {
+		if c.keys == "v" {
+			t.Errorf("registry lists v: %+v", c)
+		}
+		if strings.Contains(c.desc, "(Images / Volumes)") {
+			t.Errorf("tab row is not generic: %q", c.desc)
+		}
+	}
+	// the Images and Volumes contexts keep their own rows and never list network rows
+	for _, name := range []string{"images", "volumes", "containers"} {
+		for _, it := range buildMenuItems(menuModels(t)[name], "") {
+			if !it.header && it.cmd.section == "Networks" {
+				t.Errorf("%s lists a Networks row", name)
+			}
+		}
+	}
+}
+
+func TestMenuEnterOnNextTabFromVolumesGoesToNetworksAndLoads(t *testing.T) {
+	fn := &fakeNetworks{all: sampleNetworks()}
+	m, _, _ := bothModel(tabVolumes)
+	m.listNetworks = fn.list
+	m = openMenu(t, m)
+	m = goTo(t, m, "]", "Next tab")
+	next, cmd := m.Update(kt(tea.KeyEnter))
+	m = next.(model)
+	if m.menu != nil || m.pane2 != tabNetworks || m.focus != paneImages || cmd == nil {
+		t.Fatalf("menu=%v pane2=%v focus=%d cmd=%v", m.menu != nil, m.pane2, m.focus, cmd != nil)
+	}
+	m = feedNet(m, cmd)
+	if len(m.networks) != 4 || fn.calls() != 1 {
+		t.Errorf("networks=%d calls=%d", len(m.networks), fn.calls())
+	}
+}
+
+// --- lazygit-style panel navigation ---
+//
+// h/left/shift+tab and l/right/tab move the focus between the three panels
+// (wrapping), 1/2/3/0 jump, esc goes back from the details panel, and [ / ]
+// are the only tab keys.
+
+type navKey struct {
+	name string
+	msg  tea.Msg
+}
+
+var (
+	navPrevKeys = []navKey{{"left", kt(tea.KeyLeft)}, {"h", key("h")}, {"shift+tab", kt(tea.KeyShiftTab)}}
+	navNextKeys = []navKey{{"right", kt(tea.KeyRight)}, {"l", key("l")}, {"tab", kt(tea.KeyTab)}}
+	pane2Tabs3  = []pane2Tab{tabImages, tabVolumes, tabNetworks}
+)
+
+// navFix is a model with fake CLIs whose calls are counted.
+type navFix struct {
+	m  model
+	fd *fakeDetails
+	fv *fakeVolumes
+	fn *fakeNetworks
+}
+
+// navSnap is everything a pure focus move must leave untouched.
+type navSnap struct {
+	Source             pane
+	Pane2              pane2Tab
+	CTab, Info         string
+	Cursors            [4]int
+	Key                detailsKey
+	Vol, Net, Det, Cfg int
+	LogOff, CfgOff     int
+	LogView, CfgView   string
+	Menu, Confirm      bool
+}
+
+func (f navFix) snap(m model) navSnap {
+	return navSnap{
+		Source: m.source, Pane2: m.pane2, CTab: m.containerTab, Info: m.infoBox,
+		Cursors: [4]int{m.containersTable.Cursor(), m.imageTable.Cursor(), m.volumeTable.Cursor(), m.networkTable.Cursor()},
+		Key:     m.detailsKey,
+		Vol:     f.fv.listCalls, Net: f.fn.calls(), Det: len(f.fd.infoCalls()), Cfg: len(f.fd.cfgCalls()),
+		LogOff: m.logsViewport.YOffset, CfgOff: m.cfgViewport.YOffset,
+		LogView: m.logsViewport.View(), CfgView: m.cfgViewport.View(),
+		Menu: m.menu != nil, Confirm: m.confirm != nil || m.volConfirm != nil,
+	}
+}
+
+// navModel builds a settled model: pane 2 on p2, the container tab ct, and,
+// with open, the details panel showing the selected resource of pane 2.
+func navModel(t *testing.T, p2 pane2Tab, ct string, open bool) navFix {
+	t.Helper()
+	m, fv, fn := bothModel(p2)
+	fd := &fakeDetails{}
+	m.getContainer = fd.details
+	m.getConfig = fd.config
+	m.containerTab = ct
+	m.source = paneContainers
+	next, cmd := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	m = settle(next.(model), cmd)
+	var lines []string
+	for i := 0; i < 200; i++ {
+		lines = append(lines, fmt.Sprintf("log line %d", i))
+	}
+	m.appendLogs(lines)
+	m.logsViewport.SetYOffset(30)
+	m.cfgViewport.SetYOffset(2)
+	if open {
+		m.focusPane(paneImages)
+		m, _ = press(t, m, kt(tea.KeyEnter))
+	}
+	return navFix{m: m, fd: fd, fv: fv, fn: fn}
+}
+
+func visibleTableFocused(m model) pane {
+	switch {
+	case m.containersTable.Focused():
+		return paneContainers
+	case m.imageTable.Focused() || m.volumeTable.Focused() || m.networkTable.Focused():
+		return paneImages
+	}
+	return paneInfo
+}
+
+func TestPanelKeysOnlyMoveTheFocusAndWrap(t *testing.T) {
+	for _, p2 := range pane2Tabs3 {
+		for _, ct := range containerTabs {
+			for _, open := range []bool{false, true} {
+				fx := navModel(t, p2, ct, open)
+				for from := pane(0); from < paneCount; from++ {
+					for _, c := range []struct {
+						keys []navKey
+						step int
+					}{{navNextKeys, 1}, {navPrevKeys, -1}} {
+						for _, k := range c.keys {
+							name := fmt.Sprintf("pane2=%d/tab=%s/open=%v/from=%d/%s", p2, ct, open, from, k.name)
+							t.Run(name, func(t *testing.T) {
+								base := fx.m
+								base.focusPane(from)
+								want := pane((int(from) + c.step + int(paneCount)) % int(paneCount))
+								got, cmd := press(t, base, k.msg)
+								if got.focus != want || visibleTableFocused(got) != want {
+									t.Errorf("focus = %d (table focus %d), want %d", got.focus, visibleTableFocused(got), want)
+								}
+								if cmd != nil {
+									t.Error("moving the focus must not return a command")
+								}
+								if a, b := fx.snap(base), fx.snap(got); !reflect.DeepEqual(a, b) {
+									t.Errorf("something besides the focus changed:\nbefore %+v\nafter  %+v", a, b)
+								}
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestLeftRightAreNotTabKeysAnywhere(t *testing.T) {
+	for _, p2 := range pane2Tabs3 {
+		for _, ct := range containerTabs {
+			fx := navModel(t, p2, ct, false)
+			for from := pane(0); from < paneCount; from++ {
+				for _, k := range []tea.Msg{kt(tea.KeyLeft), kt(tea.KeyRight)} {
+					base := fx.m
+					base.focusPane(from)
+					got, _ := press(t, base, k)
+					if got.pane2 != p2 || got.containerTab != ct || got.source != paneContainers {
+						t.Errorf("pane2=%d tab=%s from %d: key %v changed pane2=%d tab=%s source=%d", p2, ct, from, k, got.pane2, got.containerTab, got.source)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestPanelKeysNeverScrollTheDetailsViewports(t *testing.T) {
+	for _, ct := range []string{containerLogsTab, containerConfigTab} {
+		fx := navModel(t, tabImages, ct, false)
+		fx.m.focusPane(paneInfo)
+		before := fx.snap(fx.m)
+		if ct == containerLogsTab && before.LogOff == 0 || ct == containerConfigTab && before.CfgOff == 0 {
+			t.Fatalf("%s: setup must leave the viewport scrolled (%+v)", ct, before.LogOff)
+		}
+		for _, k := range []tea.Msg{key("h"), key("l"), kt(tea.KeyLeft), kt(tea.KeyRight)} {
+			got, _ := press(t, fx.m, k)
+			if got.focus == paneInfo {
+				t.Errorf("%s: %v must leave the details panel", ct, k)
+			}
+			if after := fx.snap(got); !reflect.DeepEqual(before, after) {
+				t.Errorf("%s: %v changed the viewport or state:\n%+v\n%+v", ct, k, before, after)
+			}
+		}
+	}
+}
+
+func TestDigitsJumpToPanels(t *testing.T) {
+	want := map[string]pane{"1": paneContainers, "2": paneImages, "3": paneInfo, "0": paneInfo}
+	for _, p2 := range pane2Tabs3 {
+		for _, ct := range containerTabs {
+			fx := navModel(t, p2, ct, false)
+			for from := pane(0); from < paneCount; from++ {
+				for _, d := range []string{"1", "2", "3", "0"} {
+					base := fx.m
+					base.focusPane(from)
+					got, cmd := press(t, base, key(d))
+					if got.focus != want[d] || visibleTableFocused(got) != want[d] {
+						t.Errorf("pane2=%d tab=%s: %s from %d -> focus %d, want %d", p2, ct, d, from, got.focus, want[d])
+					}
+					if cmd != nil {
+						t.Errorf("%s from %d: no command expected (same panel = no-op, move = focus only)", d, from)
+					}
+					if a, b := fx.snap(base), fx.snap(got); !reflect.DeepEqual(a, b) {
+						t.Errorf("%s from %d: more than the focus changed:\n%+v\n%+v", d, from, a, b)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestEscFromDetailsClearsSelectionFirstThenReturnsToTheSourcePanel(t *testing.T) {
+	var copied []string
+	m := copyModel(&copied)
+	m.appendLogs([]string{"hello world"})
+	m.focusPane(paneInfo)
+	x0, y0 := m.logOrigin()
+	m, _ = send(m, click(x0, y0), motion(x0+4, y0))
+	if !m.logSel {
+		t.Fatal("setup: selection expected")
+	}
+	m, _ = press(t, m, kt(tea.KeyEsc))
+	if m.logSel || m.focus != paneInfo {
+		t.Errorf("first esc: sel=%v focus=%d, want selection cleared and focus kept", m.logSel, m.focus)
+	}
+	m, _ = press(t, m, kt(tea.KeyEsc))
+	if m.focus != paneContainers || !m.containersTable.Focused() {
+		t.Errorf("second esc: focus=%d, want containers", m.focus)
+	}
+}
+
+func TestEscFromDetailsGoesBackToThePanelThatFeedsIt(t *testing.T) {
+	build := map[string]func() (model, pane, pane2Tab){
+		"container": func() (model, pane, pane2Tab) {
+			m := runningModel()
+			m.getContainer = fakeContainerDetails
+			m, _ = press(t, m, kt(tea.KeyEnter))
+			return m, paneContainers, tabImages
+		},
+		"image": func() (model, pane, pane2Tab) {
+			m := imagesModel(&fakeImages{all: sampleImages()})
+			m, _ = press(t, m, kt(tea.KeyEnter))
+			return m, paneImages, tabImages
+		},
+		"volume": func() (model, pane, pane2Tab) {
+			m := volumesModel(&fakeVolumes{all: sampleVolumes()})
+			m, _ = press(t, m, kt(tea.KeyEnter))
+			return m, paneImages, tabVolumes
+		},
+		"network": func() (model, pane, pane2Tab) {
+			m := networksModel(&fakeNetworks{all: sampleNetworks()})
+			m, _ = press(t, m, kt(tea.KeyEnter))
+			return m, paneImages, tabNetworks
+		},
+	}
+	for name, mk := range build {
+		m, back, tab := mk()
+		m.focusPane(paneInfo)
+		src, info, ctab := m.source, m.infoBox, m.containerTab
+		got, cmd := press(t, m, kt(tea.KeyEsc))
+		if got.focus != back || visibleTableFocused(got) != back {
+			t.Errorf("%s: esc -> focus %d, want %d", name, got.focus, back)
+		}
+		if cmd != nil || got.source != src || got.infoBox != info || got.pane2 != tab || got.containerTab != ctab {
+			t.Errorf("%s: esc must only move the focus (cmd=%v source=%d pane2=%d)", name, cmd != nil, got.source, got.pane2)
+		}
+	}
+}
+
+func TestEscDoesNothingOnListPanels(t *testing.T) {
+	for name, m := range map[string]model{
+		"containers": runningModel(),
+		"images":     imagesModel(&fakeImages{all: sampleImages()}),
+	} {
+		m.getContainer = fakeContainerDetails
+		m, _ = press(t, m, key("x")) // absorb the initial details sync, unrelated to esc
+		got, cmd := press(t, m, kt(tea.KeyEsc))
+		if got.focus != m.focus || cmd != nil || got.source != m.source || got.infoBox != m.infoBox || got.pane2 != m.pane2 || got.containerTab != m.containerTab {
+			t.Errorf("%s: esc must do nothing (focus %d -> %d)", name, m.focus, got.focus)
+		}
+	}
+}
+
+func TestEscKeepsClosingMenuAndCancellingConfirm(t *testing.T) {
+	m := runningModel()
+	m.getContainer = fakeContainerDetails
+	m.focusPane(paneInfo)
+	m = openMenu(t, m)
+	m, _ = press(t, m, kt(tea.KeyEsc))
+	if m.menu != nil || m.focus != paneInfo {
+		t.Errorf("menu esc: menu=%v focus=%d, want closed menu and focus kept", m.menu != nil, m.focus)
+	}
+	im := selectImage(imagesModel(&fakeImages{all: sampleImages()}), sampleImages()[1].Reference)
+	im, _ = press(t, im, key("d"))
+	if im.confirm == nil {
+		t.Fatal("setup: confirm expected")
+	}
+	im, _ = press(t, im, kt(tea.KeyEsc))
+	if im.confirm != nil || im.focus != paneImages {
+		t.Errorf("confirm esc: confirm=%v focus=%d", im.confirm != nil, im.focus)
+	}
+}
+
+func TestBracketsFromContainersPanelCycleContainerTabsOnly(t *testing.T) {
+	for _, tc := range []struct {
+		k    string
+		want []string
+	}{
+		{"]", []string{containerLogsTab, containerStatsTab, containerConfigTab, containerInfoTab}},
+		{"[", []string{containerConfigTab, containerStatsTab, containerLogsTab, containerInfoTab}},
+	} {
+		fx := navModel(t, tabVolumes, containerInfoTab, true) // details show a volume (source != containers)
+		m := fx.m
+		m.focusPane(paneContainers)
+		if m.source == paneContainers {
+			t.Fatal("setup: details must show a resource of pane 2")
+		}
+		var seen []string
+		for range tc.want {
+			m, _ = press(t, m, key(tc.k))
+			seen = append(seen, m.containerTab)
+			if m.source != paneContainers || m.focus != paneContainers || m.pane2 != tabVolumes {
+				t.Errorf("%s: source=%d focus=%d pane2=%d, want containers/containers/volumes", tc.k, m.source, m.focus, m.pane2)
+			}
+		}
+		if !reflect.DeepEqual(seen, tc.want) {
+			t.Errorf("%s from pane 1: %v, want %v", tc.k, seen, tc.want)
+		}
+		if fx.fv.listCalls != 0 || fx.fn.calls() != 0 {
+			t.Errorf("%s from pane 1 must not touch pane 2's lists", tc.k)
+		}
+	}
+}
+
+func TestBracketsFromPane2CycleItsTabsAndKeepTheContainerTab(t *testing.T) {
+	for i, start := range pane2Tabs3 {
+		for _, tc := range []struct {
+			k    string
+			want pane2Tab
+		}{{"]", pane2Tabs3[(i+1)%3]}, {"[", pane2Tabs3[(i+2)%3]}} {
+			fx := navModel(t, start, containerLogsTab, false)
+			m := fx.m
+			m.focusPane(paneImages)
+			got, _ := press(t, m, key(tc.k))
+			if got.pane2 != tc.want || got.containerTab != containerLogsTab || got.source != m.source || got.focus != paneImages {
+				t.Errorf("%s from %d: pane2=%d tab=%s source=%d", tc.k, start, got.pane2, got.containerTab, got.source)
+			}
+		}
+	}
+}
+
+func TestBracketsInDetailsFollowWhatItShows(t *testing.T) {
+	fx := navModel(t, tabImages, containerInfoTab, false)
+	m := fx.m
+	m.focusPane(paneInfo)
+	got, _ := press(t, m, key("]"))
+	if got.containerTab != containerLogsTab || got.pane2 != tabImages {
+		t.Errorf("container details: tab=%s pane2=%d", got.containerTab, got.pane2)
+	}
+	for _, p2 := range pane2Tabs3 {
+		fx := navModel(t, p2, containerStatsTab, true)
+		m := fx.m
+		m.focusPane(paneInfo)
+		if m.source == paneContainers {
+			t.Fatalf("setup: pane 2 tab %d must feed the details", p2)
+		}
+		for _, k := range []string{"[", "]"} {
+			got, cmd := press(t, m, key(k))
+			if cmd != nil || !reflect.DeepEqual(fx.snap(m), fx.snap(got)) || got.focus != paneInfo {
+				t.Errorf("details of pane2=%d: %s must do nothing", p2, k)
+			}
+		}
+	}
+}
+
+var allNavKeys = []navKey{
+	{"h", key("h")}, {"l", key("l")}, {"1", key("1")}, {"2", key("2")}, {"3", key("3")}, {"0", key("0")},
+	{"left", kt(tea.KeyLeft)}, {"right", kt(tea.KeyRight)}, {"tab", kt(tea.KeyTab)}, {"shift+tab", kt(tea.KeyShiftTab)},
+	{"[", key("[")}, {"]", key("]")},
+}
+
+func TestNavigationKeysAreIgnoredWhileTheMenuIsOpen(t *testing.T) {
+	ms := menuModels(t)
+	for _, name := range []string{"containers", "images", "details-cont"} {
+		for _, k := range allNavKeys {
+			m := openMenu(t, ms[name])
+			cursor := m.menu.cursor
+			got, cmd := press(t, m, k.msg)
+			if got.focus != m.focus || got.menu == nil || got.menu.filter != "" || got.menu.filtering || got.menu.cursor != cursor ||
+				got.pane2 != m.pane2 || got.containerTab != m.containerTab || got.source != m.source || cmd != nil {
+				t.Errorf("%s: %s with the menu open changed something", name, k.name)
+			}
+		}
+	}
+}
+
+func TestNavigationKeysAreTypedIntoTheMenuFilter(t *testing.T) {
+	ms := menuModels(t)
+	for _, name := range []string{"containers", "images", "details-cont"} {
+		m := openMenu(t, ms[name])
+		m, _ = press(t, m, key("/"))
+		m = typeText(t, m, "hl1230[]")
+		if m.menu == nil || m.menu.filter != "hl1230[]" || m.focus != ms[name].focus || m.pane2 != ms[name].pane2 || m.containerTab != ms[name].containerTab {
+			t.Errorf("%s: filter=%q focus=%d", name, m.menu.filter, m.focus)
+		}
+	}
+}
+
+func TestNavigationKeysAreIgnoredWhileAConfirmIsOpen(t *testing.T) {
+	img := func() model {
+		m, _ := press(t, selectImage(imagesModel(&fakeImages{all: sampleImages()}), sampleImages()[1].Reference), key("d"))
+		return m
+	}
+	vol := func() model {
+		m, _ := press(t, selectVolume(volumesModel(&fakeVolumes{all: sampleVolumes()}), "scratch"), key("d"))
+		return m
+	}
+	for name, mk := range map[string]func() model{"image": img, "volume": vol} {
+		for _, k := range allNavKeys {
+			m := mk()
+			if m.confirm == nil && m.volConfirm == nil {
+				t.Fatalf("%s: setup: confirm expected", name)
+			}
+			got, cmd := press(t, m, k.msg)
+			if (got.confirm == nil) != (m.confirm == nil) || (got.volConfirm == nil) != (m.volConfirm == nil) || got.focus != m.focus ||
+				got.pane2 != m.pane2 || got.containerTab != m.containerTab || got.source != m.source || cmd != nil {
+				t.Errorf("%s confirm: %s changed something", name, k.name)
+			}
+		}
+	}
+}
+
+func TestMenuListsPanelNavigationAndNoArrowTabs(t *testing.T) {
+	ms := menuModels(t)
+	rows := func(m model) (all []command) {
+		for _, it := range buildMenuItems(m, "") {
+			if !it.header {
+				all = append(all, it.cmd)
+			}
+		}
+		return
+	}
+	hasKeys := func(m model, keys string) bool {
+		for _, c := range rows(m) {
+			if c.keys == keys {
+				return true
+			}
+		}
+		return false
+	}
+	for name, m := range ms {
+		for _, c := range rows(m) {
+			if c.keys == "←/→" || c.keys == "←" || c.keys == "→" {
+				t.Errorf("%s: leftover arrow row %q %q", name, c.keys, c.desc)
+			}
+		}
+		for _, k := range []string{"h / ←", "l / →", "tab", "shift+tab", "1 2 3 / 0"} {
+			if !hasKeys(m, k) {
+				t.Errorf("%s: Global lacks %q", name, k)
+			}
+		}
+	}
+	if !hasKeys(ms["containers"], "[ / ]") {
+		t.Error("the Containers context must list [ / ]")
+	}
+	for name, want := range map[string]bool{
+		"details-cont": true, "details-config": true, "details-image": true, "details-vol": true, "details-net": true,
+		"containers": false, "images": false, "volumes": false, "networks": false, "details-logs-selection": true,
+	} {
+		if got := hasKeys(ms[name], "esc"); got != want {
+			t.Errorf("%s: esc row present = %v, want %v", name, got, want)
+		}
+	}
+	// the jump row injects 2: it is disabled while panel 2 already has the focus
+	for _, it := range buildMenuItems(ms["images"], "") {
+		if !it.header && it.cmd.keys == "1 2 3 / 0" && it.enabled {
+			t.Error("the jump row must be disabled on panel 2")
+		}
 	}
 }
